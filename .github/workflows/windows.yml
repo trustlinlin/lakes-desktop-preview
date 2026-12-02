@@ -1,0 +1,37 @@
+name: Windows desktop checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v6
+      - name: Install locked Windows dependencies
+        run: uv sync --locked --no-dev --no-install-project --python 3.12
+      - run: npm --prefix desktop ci
+      - run: node desktop/node_modules/electron/install.js
+      - name: Test device preferences and queue isolation
+        run: npm --prefix desktop test
+      - name: Test Python device selection and native imports
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$PWD/src"
+          .venv/Scripts/python.exe -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv/Scripts/python.exe desktop/inspect_devices.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv/Scripts/python.exe -c "import torch, torchvision, rasterio, pyproj, pyogrio, segmentation_models_pytorch; print(torch.__version__); assert (torch.ones(2)+1).sum().item()==4"
+      - name: Parse Windows setup and packaging scripts
+        shell: pwsh
+        run: |
+          Get-ChildItem desktop/scripts/*.ps1 | ForEach-Object {
+            $tokens = $null; $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors) { throw ($parseErrors | Out-String) }
+          }

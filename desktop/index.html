@@ -10,7 +10,7 @@
 </head>
 <body>
 <header>
-  <div><h1>Lakes 水体预测</h1><p id="model-label">正在读取模型</p></div>
+  <div><h1>Lakes 水体预测</h1><p id="model-label">正在读取模型</p><p id="device-label" role="status">正在检测推理设备…</p></div>
   <div class="header-actions">
   <button id="select" class="primary">选择影像</button>
   <button id="select-folder">导入文件夹</button>
@@ -56,6 +56,14 @@
 <dialog id="preferences">
   <header><h2>设置</h2><button id="close-settings">完成</button></header>
   <div class="preferences-body">
+    <div class="device-preference">
+      <label for="device-list">推理设备</label>
+      <select id="device-list" disabled><option>正在检测…</option></select>
+      <button id="refresh-devices">重新检测</button>
+      <p id="device-status" role="status"></p>
+      <p>自动选择 NVIDIA GPU、Apple GPU 或 CPU。更改仅用于之后加入队列的任务；正在运行和已排队的任务保持原设备。</p>
+      <ul id="device-reasons"></ul>
+    </div>
     <div class="preference"><strong>模型权重默认根目录</strong><span id="directory-model"></span><button data-directory="model">更改目录</button></div>
     <div class="preference"><strong>影像默认根目录</strong><span id="directory-imagery"></span><button data-directory="imagery">更改目录</button></div>
     <div class="preference"><strong>DEM 根目录</strong><span id="directory-dem"></span><button data-directory="dem">更改目录</button></div>

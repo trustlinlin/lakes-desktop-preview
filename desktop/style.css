@@ -97,6 +97,12 @@ section { display: flex; flex-direction: column; padding: 14px 16px; min-height:
 body > header { background: #fff; padding: 12px 18px; gap: 8px 20px; }
 body > header > div:first-child { min-width: 0; flex: 1 1 260px; }
 #model-label { font-size: 12px; overflow-wrap: anywhere; }
+#device-label { font-size: 12px; overflow-wrap: anywhere; }
+.device-preference { padding-bottom: 12px; border-bottom: 1px solid #e0e7e2; }
+.device-preference label { font-weight: 600; }
+.device-preference select { max-width: 100%; margin: 6px; }
+.device-preference p, #device-reasons { font-size: 12px; overflow-wrap: anywhere; }
+#device-reasons li { display: block; color: #50635a; }
 .header-actions { align-items: center; }
 .header-actions label { display: inline-flex; align-items: center; gap: 5px; }
 button, select {

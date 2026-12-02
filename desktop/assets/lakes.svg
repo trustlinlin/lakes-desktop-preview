@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Lakes · 水体识别</title>
+  <defs>
+    <linearGradient id="land" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="1024"><stop stop-color="#1b5147"/><stop offset="1" stop-color="#102c36"/></linearGradient>
+    <linearGradient id="water" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="1024"><stop stop-color="#9af5d7"/><stop offset="1" stop-color="#249ac8"/></linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#land)"/>
+  <path d="M 350 256 C 413 202 468 239 510 224 C 572 202 673 220 701 282 C 722 330 681 369 714 415 C 752 467 805 496 770 558 C 746 600 680 609 670 661 C 658 722 598 779 533 774 C 468 768 441 723 383 712 C 317 699 254 654 270 585 C 281 539 238 494 263 440 C 289 384 329 388 321 333 C 315 299 325 277 350 256 Z" transform="translate(512 512) scale(1.16) translate(-512 -512)" fill="none" stroke="#366b65" stroke-width="5"/>
+<path d="M 350 256 C 413 202 468 239 510 224 C 572 202 673 220 701 282 C 722 330 681 369 714 415 C 752 467 805 496 770 558 C 746 600 680 609 670 661 C 658 722 598 779 533 774 C 468 768 441 723 383 712 C 317 699 254 654 270 585 C 281 539 238 494 263 440 C 289 384 329 388 321 333 C 315 299 325 277 350 256 Z" transform="translate(512 512) scale(1.32) translate(-512 -512)" fill="none" stroke="#366b65" stroke-width="5"/>
+  <path d="M 350 256 C 413 202 468 239 510 224 C 572 202 673 220 701 282 C 722 330 681 369 714 415 C 752 467 805 496 770 558 C 746 600 680 609 670 661 C 658 722 598 779 533 774 C 468 768 441 723 383 712 C 317 699 254 654 270 585 C 281 539 238 494 263 440 C 289 384 329 388 321 333 C 315 299 325 277 350 256 Z" fill="url(#water)"/>
+  <path d="M 362 445 C 420 407 458 481 516 445 C 574 409 612 480 670 443" fill="none" stroke="#f1fff8" stroke-width="22" stroke-linecap="round"/>
+<path d="M 351 553 C 409 515 447 589 505 553 C 563 517 601 588 659 551" fill="none" stroke="#f1fff8" stroke-width="22" stroke-linecap="round"/>
+</svg>

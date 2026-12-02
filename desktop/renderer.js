@@ -68,8 +68,8 @@ async function renderPreview() {
   const job = jobs.find(item => item.id === selected);
   byId('result').textContent = job?.name || '推理结果';
   byId('details').textContent = job?.status === 'done'
-    ? `水体 ${(job.area / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 4 })} km² · ${job.modelName} · 阈值 ${Number(job.threshold).toFixed(2)}`
-    : [job?.stage, job?.message === job?.stage ? '' : job?.message].filter(Boolean).join(' · ');
+    ? `水体 ${(job.area / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 4 })} km² · ${job.modelName} · 阈值 ${Number(job.threshold).toFixed(2)} · ${job.deviceName || ''}`
+    : [job?.deviceName, job?.stage, job?.message === job?.stage ? '' : job?.message].filter(Boolean).join(' · ');
   const ready = ['done', 'updating'].includes(job?.status);
   const resultKey = ready ? `${job.id}:${job.threshold}` : '';
   if (resultKey && thresholdResultKey !== resultKey) {
@@ -143,6 +143,13 @@ function render() {
       action.onclick = () => safe(() => window.lakes[operation](job.id));
       row.append(action);
     }
+    if (job.status === 'failed' && (job.actualDevice || job.device) !== 'cpu') {
+      const fallback = document.createElement('button');
+      fallback.className = 'action';
+      fallback.textContent = '使用 CPU 重试';
+      fallback.onclick = () => safe(() => window.lakes.retry(job.id, 'cpu'));
+      row.append(fallback);
+    }
     return row;
   }));
   if (focusIndex >= 0) {
@@ -178,6 +185,47 @@ function showDefaultThreshold(value) {
 window.lakes.getModel().then(showModel);
 window.lakes.onModel(showModel);
 const preferences = byId('preferences');
+function showDevices(report) {
+  const list = byId('device-list');
+  const options = [new Option('自动（推荐）', 'auto'), ...report.devices.map(device => {
+    const option = new Option(device.name + (device.available ? '' : ' · 不可用'), device.id);
+    option.disabled = !device.available;
+    return option;
+  })];
+  list.replaceChildren(...options);
+  list.value = report.selected;
+  list.disabled = false;
+  const label = report.warning || `${report.selected === 'auto' ? '自动选择' : '已选择'}：${report.resolved.name}`;
+  byId('device-label').textContent = `后续任务设备 · ${label}`;
+  byId('device-status').textContent = label;
+  byId('device-reasons').replaceChildren(...report.devices.filter(device => !device.available).map(device => {
+    const item = document.createElement('li');
+    item.textContent = `${device.name}：${device.reason}`;
+    return item;
+  }));
+}
+async function refreshDevices(refresh = false) {
+  byId('refresh-devices').disabled = true;
+  byId('device-list').disabled = true;
+  byId('device-status').textContent = '正在检测推理设备…';
+  try { showDevices(await window.lakes.getDevices(refresh)); }
+  catch (error) {
+    byId('device-status').textContent = error.message;
+    byId('device-label').textContent = '设备检测失败，请在设置中重新检测';
+  } finally { byId('refresh-devices').disabled = false; }
+}
+window.lakes.onDevice(showDevices);
+void refreshDevices();
+byId('refresh-devices').onclick = () => refreshDevices(true);
+byId('device-list').onchange = () => updatePreference(async () => {
+  const value = byId('device-list').value;
+  byId('device-list').disabled = true;
+  byId('refresh-devices').disabled = true;
+  try {
+    showDevices(await window.lakes.setDevice(value));
+    return '推理设备已保存，将用于之后加入队列的任务';
+  } finally { await refreshDevices(); }
+});
 async function refreshModels() {
   const { current, models } = await window.lakes.listModels();
   const options = models.map(model => new Option(model.name, model.path));
@@ -198,6 +246,7 @@ byId('open-settings').onclick = () => safe(async () => {
   byId('preferences-status').textContent = '';
   await refreshModels();
   preferences.showModal();
+  void refreshDevices();
 });
 byId('close-settings').onclick = () => preferences.close();
 async function updatePreference(action) {

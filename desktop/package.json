@@ -5,7 +5,10 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder"
+    "dist": "electron-builder",
+    "test": "node --test tests/device-settings.test.cjs tests/task-device.test.cjs tests/trial-data.test.cjs",
+    "prepare:win": "powershell -NoProfile -File ./scripts/prepare-runtime.ps1",
+    "dist:win": "electron-builder --win --x64 --publish never"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -19,7 +22,10 @@
       "preload.cjs",
       "renderer.js",
       "index.html",
-      "style.css"
+      "style.css",
+      "device-settings.cjs",
+      "assets/**",
+      "trial-data.cjs"
     ],
     "extraResources": [
       {
@@ -35,35 +41,59 @@
         "filter": [
           "run_inference.py",
           "export_result.py",
-          "inspect_model.py"
-          ,"rethreshold.py"
+          "inspect_model.py",
+          "rethreshold.py",
+          "inspect_devices.py"
         ]
       },
       {
-        "from": "../outputs/guizhou_E_aspp_teacher0985_x399_global_control/rgb_nir_slope/runs/seed_42/D_teacher_dense/best.pt",
-        "to": "weights/best.pt"
+        "from": "../trial-data",
+        "to": "trial-data",
+        "filter": [
+          "**/*",
+          "!terrain/aligned_slope/**",
+          "!terrain/.locks/**",
+          "!terrain/copernicus_clips/**",
+          "!**/.DS_Store"
+        ]
       },
       {
         "from": "runtime",
         "to": "runtime",
         "filter": [
-          "bin/**",
-          "lib/**",
-          "pyvenv.cfg",
-          "Electron.app/**"
+          "**/*",
+          "!**/__pycache__/**",
+          "!Electron.app/**"
         ]
       }
     ],
     "mac": {
-      "target": "dmg"
+      "target": "dmg",
+      "icon": "assets/icon.icns"
     },
     "win": {
-      "target": "nsis"
+      "target": [
+        "nsis-web"
+      ],
+      "icon": "assets/icon.ico"
     },
     "linux": {
       "target": "AppImage",
-      "category": "Science"
+      "category": "Science",
+      "icon": "assets/icon.png"
     },
-    "electronDist": "runtime/Electron.app/Contents"
-  }
+    "nsisWeb": {
+      "artifactName": "Lakes-${version}-Windows-x64-Setup.${ext}",
+      "appPackageUrl": "",
+      "include": "build/offline-installer.nsh",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "allowElevation": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true
+    }
+  },
+  "description": "Lakes water segmentation desktop trial"
 }

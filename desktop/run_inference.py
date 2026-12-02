@@ -22,11 +22,15 @@ def run(args):
     from lake_workbench.models.features import aligned_slope, assemble_features, feature_names
     from lake_workbench.models.preparation_progress import reporting
     from lake_workbench.models.runtime import load_model_checkpoint
+    from lake_workbench.devices import device_name, resolve_device
 
+    device = resolve_device(args.device)
+    emit(stage="device", device=str(device), device_name=device_name(device),
+         message=f"推理设备：{device_name(device)}")
     emit(stage="model", message="正在核对并加载交付模型")
     with args.weights.open("rb") as stream:
         model_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-    model = load_model_checkpoint(args.weights, device="cpu")
+    model = load_model_checkpoint(args.weights, device=str(device))
     names = feature_names(model.config, model.in_channels)
     if names != FEATURES or model.model_type != "unet_aspp":
         raise ValueError("权重模型结构或输入通道与交付配置不一致")
@@ -103,13 +107,14 @@ def main():
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--threshold", type=float, default=0.80)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     parser.add_argument("--reference", type=Path)
     args = parser.parse_args()
     if not 0 < args.threshold < 1:
         parser.error("阈值必须在 0 和 1 之间")
     try:
         run(args)
-    except Exception as error:
+    except (Exception, SystemExit) as error:
         emit(stage="error", message=str(error))
         return 1
     return 0

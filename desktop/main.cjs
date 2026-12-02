@@ -8,13 +8,15 @@ const { pathToFileURL } = require('node:url');
 protocol.registerSchemesAsPrivileged([{ scheme: 'lakes-preview', privileges: { standard: true, secure: true, stream: true } }]);
 const { constants, existsSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
+const { createDeviceSettings } = require('./device-settings.cjs');
+const { prepareTrialTerrain } = require('./trial-data.cjs');
 
 const root = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
 const workerRoot = app.isPackaged ? path.join(root, 'workers') : __dirname;
 const python = process.env.LAKES_PYTHON || (app.isPackaged
-  ? path.join(root, 'runtime', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+  ? path.join(root, 'runtime', process.platform === 'win32' ? 'python.exe' : 'bin/python')
   : path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'));
-const weights = process.env.LAKES_WEIGHTS || (app.isPackaged ? path.join(root, 'weights', 'best.pt') : path.join(root,
+const weights = process.env.LAKES_WEIGHTS || (app.isPackaged ? path.join(root, 'trial-data', 'best.pt') : path.join(root,
   'outputs/guizhou_E_aspp_teacher0985_x399_global_control/rgb_nir_slope/runs/seed_42/D_teacher_dense/best.pt'));
 const jobs = [];
 let window;
@@ -39,10 +41,10 @@ let directories = {};
 const trialData = path.join(root, 'trial-data');
 const trialDirectory = (name, fallback) => {
   const directory = path.join(trialData, name);
-  return !app.isPackaged && existsSync(directory) ? directory : fallback;
+  return existsSync(directory) ? directory : fallback;
 };
 const directoryKinds = {
-  model: () => trialDirectory('models', path.dirname(weights)),
+  model: () => existsSync(path.join(trialData, 'best.pt')) ? trialData : trialDirectory('models', path.dirname(weights)),
   imagery: () => trialDirectory('imagery', app.getPath('documents')),
   downloads: () => app.getPath('downloads'),
   dem: () => process.env.LAKES_TERRAIN_DIR || (app.isPackaged
@@ -50,11 +52,34 @@ const directoryKinds = {
 };
 const directorySettingsPath = () => path.join(app.getPath('userData'), 'directory-settings.json');
 const defaultDirectory = kind => directories[kind] || directoryKinds[kind]();
+const deviceSettings = createDeviceSettings({
+  filename: () => path.join(app.getPath('userData'), 'inference-settings.json'),
+  probe: () => new Promise((resolve, reject) => {
+    if (closing) return reject(new Error('应用正在退出'));
+    const child = trackChild(spawn(python, [path.join(workerRoot, 'inspect_devices.py')], {
+      cwd: root, windowsHide: true,
+      env: { ...process.env, PYTHONPATH: path.join(root, 'src'), PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+    }));
+    let output = '', errors = '';
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(new Error('设备检测超时，请重试并检查 Python 环境'));
+    }, 60000);
+    child.stdout.on('data', data => { output = (output + data).slice(-16384); });
+    child.stderr.on('data', data => { errors = (errors + data).slice(-4096); });
+    child.once('error', error => { clearTimeout(timeout); reject(error); });
+    child.once('close', code => {
+      clearTimeout(timeout);
+      if (code !== 0) return reject(new Error(errors.trim() || '无法检测推理设备，请检查 Python 依赖'));
+      try { resolve(JSON.parse(output.trim())); } catch { reject(new Error('设备检测返回了无效结果')); }
+    });
+  }),
+});
 
 function publish() {
   if (window && !window.isDestroyed()) {
-    window.webContents.send('jobs', jobs.map(({ id, image, status, message, area, stage, modelName, threshold, resumeStatus }) =>
-      ({ id, image, name: path.basename(image), status, message, area, stage, modelName, threshold, resumeStatus })));
+    window.webContents.send('jobs', jobs.map(({ id, image, status, message, area, stage, modelName, threshold, resumeStatus, device, actualDevice, deviceName }) =>
+      ({ id, image, name: path.basename(image), status, message, area, stage, modelName, threshold, resumeStatus, device, actualDevice, deviceName })));
   }
 }
 
@@ -102,7 +127,8 @@ async function drain() {
     job.stage = '准备输入';
     publish();
     await worker('run_inference.py', ['--image', job.image, '--weights', job.weights,
-      '--threshold', String(job.threshold), '--output', job.folder], event => {
+      '--threshold', String(job.threshold), '--output', job.folder, '--device', job.device], event => {
+      if (event.stage === 'device') { job.actualDevice = event.device; job.deviceName = event.device_name; }
       if (event.stage) job.stage = event.message || event.stage;
       if (event.message) job.message = event.message;
       if (event.stage === 'done') job.area = event.area_m2;
@@ -167,7 +193,7 @@ async function enqueueImages(event, filePaths, hold = false) {
   for (const image of accepted) {
     const id = randomUUID();
     jobs.push({ id, image, weights: selectedWeights, modelName: selectedModelName,
-      threshold: selectedThreshold, folder: path.join(session, id), status: hold ? 'pending' : 'queued', stage: hold ? '待开始' : '等待推理' });
+      threshold: selectedThreshold, device: deviceSettings.selected, folder: path.join(session, id), status: hold ? 'pending' : 'queued', stage: hold ? '待开始' : '等待推理' });
   }
   publish();
   void drain();
@@ -248,6 +274,16 @@ ipcMain.handle('get-directories', event => {
   authorized(event);
   return Object.fromEntries(Object.keys(directoryKinds).map(kind => [kind, defaultDirectory(kind)]));
 });
+ipcMain.handle('get-devices', (event, refresh) => {
+  authorized(event);
+  return deviceSettings.get(refresh === true);
+});
+ipcMain.handle('set-device', async (event, device) => {
+  authorized(event);
+  const report = await deviceSettings.set(device);
+  if (!closing && window && !window.isDestroyed()) window.webContents.send('device', report);
+  return report;
+});
 ipcMain.handle('choose-directory', async (event, kind) => {
   authorized(event);
   if (!Object.hasOwn(directoryKinds, kind)) throw new Error('目录类型无效');
@@ -325,18 +361,24 @@ async function selectModel(candidate) {
     throw new Error('桌面推理要求模型包含 RGB、NIR 和坡度共五个输入通道');
   }
   selectedWeights = candidate;
-  selectedModelName = candidate.endsWith(path.sep + preferredModel) || (!process.env.LAKES_WEIGHTS && candidate === weights) ? deliveryModelName : metadata.name;
+  selectedModelName = candidate.endsWith(path.sep + path.normalize(preferredModel)) || (!process.env.LAKES_WEIGHTS && candidate === weights) ? deliveryModelName : metadata.name;
   const model = { ...metadata, name: selectedModelName, path: candidate, threshold: selectedThreshold };
   window.webContents.send('model', model);
   return model;
 }
-ipcMain.handle('retry', (event, id) => {
+ipcMain.handle('retry', (event, id, device) => {
   authorized(event);
+  if (device !== undefined && device !== 'cpu') throw new Error('重试设备只能显式指定 CPU');
   const job = jobs.find(item => item.id === id && ['failed', 'cancelled'].includes(item.status));
   if (!job) return;
+  if (active?.id === id) throw new Error('请等待当前任务停止后再重试');
+  if (device === 'cpu') job.device = 'cpu';
+  delete job.actualDevice;
+  delete job.deviceName;
   delete job.resumeStatus;
   job.status = 'queued';
   job.message = '';
+  job.stage = '等待推理';
   publish();
   void drain();
 });
@@ -385,7 +427,7 @@ ipcMain.handle('rethreshold', async (event, id, threshold) => {
       });
     } else {
       await worker('run_inference.py', ['--image', job.image, '--weights', job.weights,
-        '--threshold', String(threshold), '--output', staging], event => {
+        '--threshold', String(threshold), '--output', staging, '--device', job.actualDevice || job.device], event => {
         if (event.stage === 'done') area = event.area_m2;
       });
     }
@@ -459,7 +501,7 @@ ipcMain.handle('start-pending', event => {
   const pending = jobs.filter(job => job.status === 'pending');
   for (const job of pending) {
     Object.assign(job, { weights: selectedWeights, modelName: selectedModelName,
-      threshold: selectedThreshold, status: 'queued', stage: '等待推理' });
+      threshold: selectedThreshold, device: deviceSettings.selected, status: 'queued', stage: '等待推理' });
   }
   publish();
   void drain();
@@ -553,6 +595,9 @@ ipcMain.handle('save', async (event, id, format) => {
 });
 
 app.whenReady().then(async () => {
+  const icon = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+  if (process.platform === 'darwin') app.dock?.setIcon(icon);
+  await deviceSettings.load();
   try {
     const settings = JSON.parse(await readFile(directorySettingsPath(), 'utf8'));
     for (const kind of Object.keys(directoryKinds)) {
@@ -561,12 +606,15 @@ app.whenReady().then(async () => {
   } catch (error) {
     if (error.code !== 'ENOENT') console.warn('无法读取默认目录设置', error);
   }
+  if (app.isPackaged && !directories.dem && !process.env.LAKES_TERRAIN_DIR) {
+    await prepareTrialTerrain(path.join(trialData, 'terrain'), defaultDirectory('dem'));
+  }
   if (!process.env.LAKES_WEIGHTS) {
     const preferred = path.join(defaultDirectory('model'), preferredModel);
     if (await stat(preferred).then(info => info.isFile(), () => false)) {
       selectedWeights = preferred;
       selectedModelName = deliveryModelName;
-    } else if (!app.isPackaged && existsSync(path.join(trialData, 'best.pt'))) {
+    } else if (existsSync(path.join(trialData, 'best.pt'))) {
       selectedWeights = path.join(trialData, 'best.pt');
       selectedModelName = deliveryModelName;
     }
@@ -585,12 +633,16 @@ app.whenReady().then(async () => {
       { signal: request.signal });
   });
   window = new BrowserWindow({
+    icon,
     title: 'Lakes 水体预测', width: 1160, height: 780, minWidth: 680, minHeight: 540,
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   await window.loadFile(path.join(__dirname, 'index.html'));
+}).catch(error => {
+  dialog.showErrorBox('Lakes 启动失败', error.message);
+  app.quit();
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
