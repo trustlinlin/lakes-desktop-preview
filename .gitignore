@@ -14,3 +14,6 @@ outputs/
 *.tiff
 *.img
 *.log
+
+/trial-data/
+/.trial-profile/

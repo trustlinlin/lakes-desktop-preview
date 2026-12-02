@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('lakes', {
   select: () => ipcRenderer.invoke('select'),
   selectDirectories: () => ipcRenderer.invoke('select-directories'),
+  listModels: () => ipcRenderer.invoke('list-models'),
+  selectModel: candidate => ipcRenderer.invoke('select-model', candidate),
   chooseModel: () => ipcRenderer.invoke('choose-model'),
   getDirectories: () => ipcRenderer.invoke('get-directories'),
   chooseDirectory: kind => ipcRenderer.invoke('choose-directory', kind),

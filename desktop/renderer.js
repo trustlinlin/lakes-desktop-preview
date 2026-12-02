@@ -178,10 +178,25 @@ function showDefaultThreshold(value) {
 window.lakes.getModel().then(showModel);
 window.lakes.onModel(showModel);
 const preferences = byId('preferences');
+async function refreshModels() {
+  const { current, models } = await window.lakes.listModels();
+  const options = models.map(model => new Option(model.name, model.path));
+  if (!models.some(model => model.path === current)) options.unshift(new Option('当前权重（目录外）', current));
+  const list = byId('model-list');
+  list.replaceChildren(...options);
+  list.value = current;
+}
+byId('model-list').onchange = () => updatePreference(async () => {
+  try {
+    const model = await window.lakes.selectModel(byId('model-list').value);
+    return `已选用 ${model.name}`;
+  } finally { await refreshModels(); }
+});
 byId('open-settings').onclick = () => safe(async () => {
   const directories = await window.lakes.getDirectories();
   for (const [kind, directory] of Object.entries(directories)) byId('directory-' + kind).textContent = directory;
   byId('preferences-status').textContent = '';
+  await refreshModels();
   preferences.showModal();
 });
 byId('close-settings').onclick = () => preferences.close();
@@ -194,12 +209,16 @@ for (const button of document.querySelectorAll('[data-directory]')) {
   button.onclick = () => updatePreference(async () => {
     const kind = button.dataset.directory;
     const directory = await window.lakes.chooseDirectory(kind);
-    if (directory) byId('directory-' + kind).textContent = directory;
+    if (directory) {
+      byId('directory-' + kind).textContent = directory;
+      if (kind === 'model') await refreshModels();
+    }
     return directory && '默认目录已保存';
   });
 }
 byId('choose-model').onclick = () => updatePreference(async () => {
   const model = await window.lakes.chooseModel();
+  if (model) await refreshModels();
   return model && `已校验并选用 ${model.name}`;
 });
 byId('threshold').oninput = () => { byId('threshold-value').value = Number(byId('threshold').value).toFixed(2); };

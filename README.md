@@ -17,24 +17,27 @@ Lakes 对本地五波段遥感影像进行水体分割。可导入文件或文�
 | guizhou_22592 | S2C_MSIL1C_20250512.img | N25 E105 |
 | guizhou_22598 | S2C_MSIL1C_20250512.img | N25 E105 |
 
-试用权重、影像和 DEM 由项目组单独提供。
+试用权重、影像和 DEM 由项目组单独提供。资料包包含两份贵州 E 权重。默认模型是贵州 D ASPP 教师固定 0.985 的模型（验证 IoU 97.81%）。另一份是贵州 C 教师固定 0.975 的模型（验证 IoU 95.85%）。
+
+在「设置」中选择模型根目录，应用会扫描目录及其子目录中的 `.pt` 和 `.pth` 文件，在「当前模型」下拉框中显示。也可直接从文件选择权重。若根目录包含 `guizhou_E_teacher0985_IoU97.81/best.pt`，启动时会优先选中它。显式设置 `LAKES_WEIGHTS` 时使用该环境变量指定的权重。
 
 ## 安装依赖和启动
 
 克隆仓库并在仓库根目录运行：
 
 ```bash
-uv sync --locked --no-dev --python 3.12
+uv sync --locked --no-dev --no-install-project --python 3.12
 npm --prefix desktop ci
+(cd desktop && ./node_modules/.bin/install-electron)
 ```
 
-将下列两个路径替换为实际的权重文件和 DEM 根目录：
+将试用资料 ZIP 解压到仓库根目录的 `trial-data/`，使其包含 `best.pt`、`models/`、`imagery/` 和 `terrain/`，然后启动：
 
 ```bash
-LAKES_WEIGHTS="/absolute/path/to/best.pt" \
-LAKES_TERRAIN_DIR="/absolute/path/to/terrain" \
-npm --prefix desktop start
+npm --prefix desktop start -- --user-data-dir="$PWD/.trial-profile"
 ```
+
+试用版会自动使用资料包的模型目录、影像目录和 DEM 根目录。输出默认从系统「下载」目录开始选择。用户可在「设置」中修改，已保存的目录优先。资料包放在其他位置时，可用 `LAKES_WEIGHTS` 和 `LAKES_TERRAIN_DIR` 指定启动权重和 DEM 根目录。
 
 首次验证可先选一张影像，使用全局默认阈值 0.80。文件夹导入会先扫描，点击「开始推理」后进入队列。预测完成后，可查看原图与掩膜叠加，通过「仅更新这张」修改单图阈值，再保存 PNG 或 Shapefile ZIP。
 

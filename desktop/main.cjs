@@ -6,7 +6,7 @@ const { readdir, stat } = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 protocol.registerSchemesAsPrivileged([{ scheme: 'lakes-preview', privileges: { standard: true, secure: true, stream: true } }]);
-const { constants } = require('node:fs');
+const { constants, existsSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
 
 const root = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
@@ -30,15 +30,23 @@ function trackChild(child) {
 let session;
 let selectedWeights = weights;
 const deliveryModelName = '贵州 E · EfficientNet-B0＋ASPP＋U-Net Decoder · 四光谱＋坡度 · 最高验证 IoU 97.81%';
-let selectedModelName = process.env.LAKES_WEIGHTS ? path.basename(weights) : deliveryModelName;
+const preferredModel = 'guizhou_E_teacher0985_IoU97.81/best.pt';
+const modelLabel = file => path.basename(file) === 'best.pt' && path.basename(path.dirname(file)).startsWith('guizhou_E_teacher')
+  ? path.basename(path.dirname(file)) : path.basename(file);
+let selectedModelName = process.env.LAKES_WEIGHTS ? modelLabel(weights) : deliveryModelName;
 let selectedThreshold = 0.8;
 let directories = {};
+const trialData = path.join(root, 'trial-data');
+const trialDirectory = (name, fallback) => {
+  const directory = path.join(trialData, name);
+  return !app.isPackaged && existsSync(directory) ? directory : fallback;
+};
 const directoryKinds = {
-  model: () => path.dirname(weights),
-  imagery: () => app.getPath('documents'),
+  model: () => trialDirectory('models', path.dirname(weights)),
+  imagery: () => trialDirectory('imagery', app.getPath('documents')),
   downloads: () => app.getPath('downloads'),
   dem: () => process.env.LAKES_TERRAIN_DIR || (app.isPackaged
-    ? path.join(app.getPath('userData'), 'terrain') : path.join(root, 'data', 'terrain')),
+    ? path.join(app.getPath('userData'), 'terrain') : trialDirectory('terrain', path.join(root, 'data', 'terrain'))),
 };
 const directorySettingsPath = () => path.join(app.getPath('userData'), 'directory-settings.json');
 const defaultDirectory = kind => directories[kind] || directoryKinds[kind]();
@@ -260,6 +268,34 @@ ipcMain.handle('choose-directory', async (event, kind) => {
   }
   return filePaths[0];
 });
+async function listModels() {
+  const folder = defaultDirectory('model');
+  const models = [];
+  async function scan(dir, depth) {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory() && depth > 0 && !entry.name.startsWith('.')) await scan(file, depth - 1);
+      if (entry.isFile() && /\.(pt|pth)$/i.test(entry.name)) {
+        models.push({ path: file, name: path.relative(folder, file) });
+      }
+    }
+  }
+  await scan(folder, 3);
+  return models.sort((a, b) => a.name.localeCompare(b.name));
+}
+ipcMain.handle('list-models', async event => {
+  authorized(event);
+  return { current: selectedWeights, models: await listModels() };
+});
+ipcMain.handle('select-model', async (event, candidate) => {
+  authorized(event);
+  if (!(await listModels()).some(model => model.path === candidate)) throw new Error('该权重不在模型列表中');
+  return selectModel(candidate);
+});
 ipcMain.handle('choose-model', async event => {
   authorized(event);
   const { filePaths } = await dialog.showOpenDialog(window, {
@@ -268,7 +304,9 @@ ipcMain.handle('choose-model', async event => {
     filters: [{ name: 'PyTorch 模型权重', extensions: ['pt', 'pth'] }],
   });
   if (!filePaths.length) return null;
-  const candidate = path.resolve(filePaths[0]);
+  return selectModel(path.resolve(filePaths[0]));
+});
+async function selectModel(candidate) {
   let metadata;
   const inspection = trackChild(spawn(python, [path.join(workerRoot, 'inspect_model.py'), candidate], {
     cwd: root, windowsHide: true,
@@ -287,11 +325,11 @@ ipcMain.handle('choose-model', async event => {
     throw new Error('桌面推理要求模型包含 RGB、NIR 和坡度共五个输入通道');
   }
   selectedWeights = candidate;
-  selectedModelName = !process.env.LAKES_WEIGHTS && candidate === weights ? deliveryModelName : metadata.name;
+  selectedModelName = candidate.endsWith(path.sep + preferredModel) || (!process.env.LAKES_WEIGHTS && candidate === weights) ? deliveryModelName : metadata.name;
   const model = { ...metadata, name: selectedModelName, path: candidate, threshold: selectedThreshold };
   window.webContents.send('model', model);
   return model;
-});
+}
 ipcMain.handle('retry', (event, id) => {
   authorized(event);
   const job = jobs.find(item => item.id === id && ['failed', 'cancelled'].includes(item.status));
@@ -522,6 +560,16 @@ app.whenReady().then(async () => {
     }
   } catch (error) {
     if (error.code !== 'ENOENT') console.warn('无法读取默认目录设置', error);
+  }
+  if (!process.env.LAKES_WEIGHTS) {
+    const preferred = path.join(defaultDirectory('model'), preferredModel);
+    if (await stat(preferred).then(info => info.isFile(), () => false)) {
+      selectedWeights = preferred;
+      selectedModelName = deliveryModelName;
+    } else if (!app.isPackaged && existsSync(path.join(trialData, 'best.pt'))) {
+      selectedWeights = path.join(trialData, 'best.pt');
+      selectedModelName = deliveryModelName;
+    }
   }
   session = path.join(app.getPath('temp'), 'lakes-desktop-' + randomUUID());
   await mkdir(session, { recursive: true });
