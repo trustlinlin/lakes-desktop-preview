@@ -17,6 +17,9 @@
   "build": {
     "appId": "org.lakes.desktop",
     "productName": "Lakes",
+    "toolsets": {
+      "nsis": "1.2.1"
+    },
     "files": [
       "main.cjs",
       "preload.cjs",
