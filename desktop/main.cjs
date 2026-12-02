@@ -1,0 +1,561 @@
+const { app, BrowserWindow, dialog, ipcMain, net, protocol } = require('electron');
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const { copyFile, mkdir, readFile, rename, rm, writeFile } = require('node:fs/promises');
+const { readdir, stat } = require('node:fs/promises');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+protocol.registerSchemesAsPrivileged([{ scheme: 'lakes-preview', privileges: { standard: true, secure: true, stream: true } }]);
+const { constants } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+
+const root = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
+const workerRoot = app.isPackaged ? path.join(root, 'workers') : __dirname;
+const python = process.env.LAKES_PYTHON || (app.isPackaged
+  ? path.join(root, 'runtime', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+  : path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'));
+const weights = process.env.LAKES_WEIGHTS || (app.isPackaged ? path.join(root, 'weights', 'best.pt') : path.join(root,
+  'outputs/guizhou_E_aspp_teacher0985_x399_global_control/rgb_nir_slope/runs/seed_42/D_teacher_dense/best.pt'));
+const jobs = [];
+let window;
+let active;
+let closing = false;
+const children = new Set();
+
+function trackChild(child) {
+  children.add(child);
+  child.once('close', () => children.delete(child));
+  return child;
+}
+let session;
+let selectedWeights = weights;
+const deliveryModelName = '贵州 E · EfficientNet-B0＋ASPP＋U-Net Decoder · 四光谱＋坡度 · 最高验证 IoU 97.81%';
+let selectedModelName = process.env.LAKES_WEIGHTS ? path.basename(weights) : deliveryModelName;
+let selectedThreshold = 0.8;
+let directories = {};
+const directoryKinds = {
+  model: () => path.dirname(weights),
+  imagery: () => app.getPath('documents'),
+  downloads: () => app.getPath('downloads'),
+  dem: () => process.env.LAKES_TERRAIN_DIR || (app.isPackaged
+    ? path.join(app.getPath('userData'), 'terrain') : path.join(root, 'data', 'terrain')),
+};
+const directorySettingsPath = () => path.join(app.getPath('userData'), 'directory-settings.json');
+const defaultDirectory = kind => directories[kind] || directoryKinds[kind]();
+
+function publish() {
+  if (window && !window.isDestroyed()) {
+    window.webContents.send('jobs', jobs.map(({ id, image, status, message, area, stage, modelName, threshold, resumeStatus }) =>
+      ({ id, image, name: path.basename(image), status, message, area, stage, modelName, threshold, resumeStatus })));
+  }
+}
+
+function worker(script, args, onProgress = () => {}) {
+  if (closing) throw new Error('应用正在退出');
+  const child = trackChild(spawn(python, [path.join(workerRoot, script), ...args], {
+    cwd: root,
+    windowsHide: true,
+    env: {
+      ...process.env, PYTHONPATH: path.join(root, 'src'), PYTHONUTF8: '1',
+      PYTHONDONTWRITEBYTECODE: '1',
+      LAKES_TERRAIN_DIR: defaultDirectory('dem'),
+    },
+  }));
+  if (active) active.child = child;
+  let error = '';
+  let workerError;
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => {
+    try {
+      const event = JSON.parse(line);
+      if (event.stage === 'error') workerError = event.message;
+      onProgress(event);
+    } catch { /* Worker logs are separate from progress. */ }
+  });
+  child.stderr.on('data', chunk => { error = (error + chunk.toString()).slice(-4096); });
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? resolve() : reject(new Error(workerError || error.trim() || '任务已停止')));
+  });
+}
+
+async function drain() {
+  if (active || closing) return;
+  const job = jobs.find(item => item.status === 'queued');
+  if (!job) return;
+  active = { id: job.id, cancelled: false };
+  job.status = 'running';
+  publish();
+  try {
+    await rm(job.folder, { recursive: true, force: true });
+    await mkdir(job.folder, { recursive: true });
+    job.resultFolder = job.folder;
+    if (active.cancelled) return;
+    job.stage = '准备输入';
+    publish();
+    await worker('run_inference.py', ['--image', job.image, '--weights', job.weights,
+      '--threshold', String(job.threshold), '--output', job.folder], event => {
+      if (event.stage) job.stage = event.message || event.stage;
+      if (event.message) job.message = event.message;
+      if (event.stage === 'done') job.area = event.area_m2;
+      publish();
+    });
+    if (active.cancelled) return;
+    job.message = '正在生成预览';
+    publish();
+    await worker('export_result.py', ['preview', job.folder, '--image', job.image, '--limit', '2048']);
+    job.status = 'done';
+    job.message = '';
+  } catch (error) {
+    job.status = 'failed';
+    job.message = error.message;
+  } finally {
+    if (active.cancelled) {
+      job.status = 'cancelled';
+      job.stage = '';
+      job.message = '';
+    }
+    active = undefined;
+    publish();
+    void drain();
+  }
+}
+
+function authorized(event) {
+  if (!window || event.sender !== window.webContents) throw new Error('无效的窗口');
+}
+
+async function enqueueImages(event, filePaths, hold = false) {
+  authorized(event);
+  const accepted = [];
+  const rejected = [];
+  const alreadyAdded = new Set(jobs.map(job => path.resolve(job.image)));
+  const duplicates = [];
+  for (const value of filePaths) {
+    const image = path.resolve(value);
+    const extension = path.extname(image).toLowerCase();
+    if (!['.tif', '.tiff', '.img'].includes(extension)) {
+      rejected.push(path.basename(image) + '：仅支持 .img、.tif、.tiff');
+      continue;
+    }
+    if (extension === '.img') {
+      try {
+        const headers = (await readdir(path.dirname(image))).filter(name =>
+          path.parse(name).name.toLowerCase() === path.parse(image).name.toLowerCase()
+          && path.extname(name).toLowerCase() === '.hdr');
+        if (!headers.length) throw new Error('HDR not found');
+      } catch {
+        rejected.push(path.basename(image) + '：缺少同名 .hdr 文件');
+        continue;
+      }
+    }
+    if (alreadyAdded.has(image)) {
+      duplicates.push(path.basename(image));
+      continue;
+    }
+    alreadyAdded.add(image);
+    accepted.push(image);
+  }
+  for (const image of accepted) {
+    const id = randomUUID();
+    jobs.push({ id, image, weights: selectedWeights, modelName: selectedModelName,
+      threshold: selectedThreshold, folder: path.join(session, id), status: hold ? 'pending' : 'queued', stage: hold ? '待开始' : '等待推理' });
+  }
+  publish();
+  void drain();
+  return { rejected, duplicates, added: accepted.length };
+}
+
+async function scanDirectory(folder, recursive, imageFiles, seen) {
+  const entries = await readdir(folder, { withFileTypes: true });
+  for (const entry of entries) {
+    const target = path.join(folder, entry.name);
+    if (entry.isDirectory() && recursive) await scanDirectory(target, recursive, imageFiles, seen);
+    else if (entry.isFile() && ['.img', '.tif', '.tiff'].includes(path.extname(entry.name).toLowerCase())) {
+      const resolved = path.resolve(target);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        imageFiles.push(resolved);
+      }
+    }
+  }
+}
+
+async function importDirectories(event, folders, recursive) {
+  authorized(event);
+  const seen = new Set();
+  const imageFiles = [];
+  let hold = false;
+  for (const folder of folders) {
+    const details = await stat(folder);
+    if (details.isDirectory()) {
+      hold = true;
+      await scanDirectory(folder, recursive, imageFiles, seen);
+    }
+    else imageFiles.push(folder);
+  }
+  const result = await enqueueImages(event, imageFiles, hold);
+  return { ...result, scanned: imageFiles.length };
+}
+
+ipcMain.handle('select', async event => {
+  authorized(event);
+  const { filePaths } = await dialog.showOpenDialog(window, {
+    properties: ['openFile', 'multiSelections'],
+    defaultPath: defaultDirectory('imagery'),
+    filters: [{ name: 'Lakes 五波段影像', extensions: ['tif', 'tiff', 'img'] }],
+  });
+  return enqueueImages(event, filePaths);
+});
+ipcMain.handle('select-directories', async event => {
+  authorized(event);
+  const { filePaths } = await dialog.showOpenDialog(window, {
+    properties: ['openDirectory', 'multiSelections'],
+    defaultPath: defaultDirectory('imagery'),
+  });
+  if (!filePaths.length) return null;
+  const choice = await dialog.showMessageBox(window, {
+    type: 'question', buttons: ['包含子文件夹', '仅当前文件夹', '取消'], defaultId: 0, cancelId: 2,
+    message: '扫描所选文件夹中的影像',
+  });
+  if (choice.response === 2) return null;
+  return importDirectories(event, filePaths, choice.response === 0);
+});
+ipcMain.handle('enqueue-dropped', (event, entries) => {
+  if (!Array.isArray(entries)) throw new Error('无效的拖入文件列表');
+  return importDirectories(event, entries, true);
+});
+ipcMain.handle('get-model', event => {
+  authorized(event);
+  return { name: selectedModelName, path: selectedWeights, threshold: selectedThreshold };
+});
+ipcMain.handle('set-threshold', (event, value) => {
+  authorized(event);
+  const threshold = Number(value);
+  if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1) throw new Error('阈值必须介于 0 和 1 之间');
+  selectedThreshold = threshold;
+  return threshold;
+});
+ipcMain.handle('get-directories', event => {
+  authorized(event);
+  return Object.fromEntries(Object.keys(directoryKinds).map(kind => [kind, defaultDirectory(kind)]));
+});
+ipcMain.handle('choose-directory', async (event, kind) => {
+  authorized(event);
+  if (!Object.hasOwn(directoryKinds, kind)) throw new Error('目录类型无效');
+  const { filePaths } = await dialog.showOpenDialog(window, {
+    defaultPath: defaultDirectory(kind), properties: ['openDirectory'],
+  });
+  if (!filePaths.length) return null;
+  const next = { ...directories, [kind]: filePaths[0] };
+  const target = directorySettingsPath();
+  const temporary = target + '.' + randomUUID();
+  await mkdir(path.dirname(target), { recursive: true });
+  try {
+    await writeFile(temporary, JSON.stringify(next));
+    await rename(temporary, target);
+    directories = next;
+  } finally {
+    await rm(temporary, { force: true });
+  }
+  return filePaths[0];
+});
+ipcMain.handle('choose-model', async event => {
+  authorized(event);
+  const { filePaths } = await dialog.showOpenDialog(window, {
+    properties: ['openFile'],
+    defaultPath: defaultDirectory('model'),
+    filters: [{ name: 'PyTorch 模型权重', extensions: ['pt', 'pth'] }],
+  });
+  if (!filePaths.length) return null;
+  const candidate = path.resolve(filePaths[0]);
+  let metadata;
+  const inspection = trackChild(spawn(python, [path.join(workerRoot, 'inspect_model.py'), candidate], {
+    cwd: root, windowsHide: true,
+    env: { ...process.env, PYTHONPATH: path.join(root, 'src'), PYTHONDONTWRITEBYTECODE: '1' },
+  }));
+  const lines = createInterface({ input: inspection.stdout });
+  lines.on('line', line => { try { metadata = JSON.parse(line); } catch { /* Ignore progress text. */ } });
+  const errors = [];
+  inspection.stderr.on('data', chunk => errors.push(chunk.toString()));
+  const code = await new Promise((resolve, reject) => {
+    inspection.once('error', reject);
+    inspection.once('close', resolve);
+  });
+  if (code !== 0 || !metadata) throw new Error(errors.join('').trim() || '模型格式或配置不受支持');
+  if (!metadata.input_bands.includes('slope_degrees') || metadata.input_bands.length !== 5) {
+    throw new Error('桌面推理要求模型包含 RGB、NIR 和坡度共五个输入通道');
+  }
+  selectedWeights = candidate;
+  selectedModelName = !process.env.LAKES_WEIGHTS && candidate === weights ? deliveryModelName : metadata.name;
+  const model = { ...metadata, name: selectedModelName, path: candidate, threshold: selectedThreshold };
+  window.webContents.send('model', model);
+  return model;
+});
+ipcMain.handle('retry', (event, id) => {
+  authorized(event);
+  const job = jobs.find(item => item.id === id && ['failed', 'cancelled'].includes(item.status));
+  if (!job) return;
+  delete job.resumeStatus;
+  job.status = 'queued';
+  job.message = '';
+  publish();
+  void drain();
+});
+ipcMain.handle('remove', async (event, id) => {
+  authorized(event);
+  const index = jobs.findIndex(item => item.id === id && active?.id !== id);
+  if (index < 0) return false;
+  const [job] = jobs.splice(index, 1);
+  await rm(job.folder, { recursive: true, force: true });
+  publish();
+  return true;
+});
+ipcMain.handle('remove-many', async (event, ids) => {
+  authorized(event);
+  const removable = jobs.filter(job => ids.includes(job.id) && active?.id !== job.id);
+  for (const job of removable) {
+    jobs.splice(jobs.indexOf(job), 1);
+    await rm(job.folder, { recursive: true, force: true });
+  }
+  publish();
+  return removable.length;
+});
+ipcMain.handle('rethreshold', async (event, id, threshold) => {
+  authorized(event);
+  if (active) throw new Error('当前有任务运行，请等待队列空闲后再调整阈值');
+  const job = jobs.find(item => item.id === id && item.status === 'done');
+  if (!job) throw new Error('请选择已完成的影像');
+  threshold = Number(threshold);
+  if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1) throw new Error('阈值必须介于 0 和 1 之间');
+  const previous = job.resultFolder;
+  const staging = path.join(job.folder, randomUUID());
+  active = { id, cancelled: false };
+  let area = job.area;
+  job.status = 'updating'; job.stage = '按新阈值重新生成'; job.message = '';
+  publish();
+  try {
+    await mkdir(staging);
+    const probability = job.probability || path.join(previous, 'probability.npy');
+    if (await stat(probability).then(() => true, error => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    })) {
+      await copyFile(path.join(previous, 'mask.tif'), path.join(staging, 'mask.tif'));
+      await worker('rethreshold.py', ['--folder', staging, '--probability', probability, '--threshold', String(threshold)], event => {
+        if (event.stage === 'done') area = event.area_m2;
+      });
+    } else {
+      await worker('run_inference.py', ['--image', job.image, '--weights', job.weights,
+        '--threshold', String(threshold), '--output', staging], event => {
+        if (event.stage === 'done') area = event.area_m2;
+      });
+    }
+    if (active.cancelled) return false;
+    await worker('export_result.py', ['preview', staging, '--image', job.image, '--limit', '2048']);
+    if (active.cancelled) return false;
+    if (await stat(path.join(staging, 'probability.npy')).then(() => true, () => false)) {
+      job.probability = path.join(staging, 'probability.npy');
+    } else if (previous === job.folder) {
+      // The first result also owns the probability array shared by later revisions.
+      job.probability = probability;
+    }
+    job.resultFolder = staging;
+    job.threshold = threshold;
+    job.area = area;
+    return { threshold: job.threshold };
+  } catch (error) {
+    if (active.cancelled) return false;
+    throw error;
+  } finally {
+    job.status = 'done'; job.stage = '已完成';
+    if (job.resultFolder !== staging) await rm(staging, { recursive: true, force: true }).catch(console.error);
+    else if (previous !== job.folder && !job.probability?.startsWith(previous + path.sep)) {
+      await rm(previous, { recursive: true, force: true }).catch(console.error);
+    }
+    active = undefined; publish(); void drain();
+  }
+});
+const exportFiles = { png: 'preview.png', zip: 'water.zip' };
+
+async function exportSource(job, format) {
+  if (format === 'zip') await worker('export_result.py', ['shapefile', job.resultFolder]);
+  return path.join(job.resultFolder, exportFiles[format]);
+}
+
+ipcMain.handle('export-many', async (event, ids, format) => {
+  authorized(event);
+  if (!Object.hasOwn(exportFiles, format)) throw new Error('不支持的导出格式');
+  const { filePaths } = await dialog.showOpenDialog(window, { defaultPath: defaultDirectory('downloads'), properties: ['openDirectory', 'createDirectory'] });
+  if (!filePaths.length) return null;
+  if (active) throw new Error('请等当前任务完成后再批量导出');
+  const results = { saved: [], failed: [] };
+  active = { id: null };
+  try {
+    for (const job of jobs.filter(job => ids.includes(job.id) && job.status === 'done')) {
+      active.id = job.id;
+      try {
+        const source = await exportSource(job, format);
+        const stem = `${path.parse(job.image).name}_water_${job.threshold}`;
+        for (let index = 1; ; index++) {
+          const name = `${stem}${index === 1 ? '' : '_' + index}.${format}`;
+          try {
+            await copyFile(source, path.join(filePaths[0], name), constants.COPYFILE_EXCL);
+            results.saved.push(name);
+            break;
+          } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+          }
+        }
+      } catch (error) {
+        results.failed.push({ id: job.id, name: job.image, message: error.message });
+      }
+    }
+  } finally {
+    active = undefined; void drain();
+  }
+  return results;
+});
+ipcMain.handle('start-pending', event => {
+  authorized(event);
+  const pending = jobs.filter(job => job.status === 'pending');
+  for (const job of pending) {
+    Object.assign(job, { weights: selectedWeights, modelName: selectedModelName,
+      threshold: selectedThreshold, status: 'queued', stage: '等待推理' });
+  }
+  publish();
+  void drain();
+  return pending.length;
+});
+ipcMain.handle('cancel-all', event => {
+  authorized(event);
+  for (const job of jobs) {
+    if (['queued', 'pending'].includes(job.status)) {
+      job.resumeStatus = job.status;
+      job.status = 'cancelled';
+      job.stage = '';
+    }
+  }
+  const running = jobs.find(job => job.id === active?.id && ['running', 'updating'].includes(job.status));
+  if (running) {
+    if (running.status === 'running') running.resumeStatus = 'queued';
+    active.cancelled = true;
+    active.child?.kill();
+  }
+  publish();
+});
+ipcMain.handle('resume-all', event => {
+  authorized(event);
+  const restored = { queued: 0, pending: 0 };
+  for (const job of jobs) {
+    if (job.status !== 'cancelled' || !job.resumeStatus) continue;
+    job.status = job.resumeStatus;
+    job.stage = job.status === 'pending' ? '待开始' : '等待推理';
+    job.message = '';
+    restored[job.status]++;
+    delete job.resumeStatus;
+  }
+  publish();
+  void drain();
+  return restored;
+});
+ipcMain.handle('cancel', (event, id) => {
+  authorized(event);
+  const job = jobs.find(item => item.id === id);
+  if (['queued', 'pending'].includes(job?.status)) {
+    job.status = 'cancelled';
+    job.stage = '';
+    publish();
+  } else if (['running', 'updating'].includes(job?.status) && active?.id === id) {
+    active.cancelled = true;
+    active.child?.kill();
+  }
+});
+const previewFiles = {
+  base: 'base.png', prediction: 'preview.png',
+  'thumbnail-base': 'thumbnail-base.png', 'thumbnail-prediction': 'thumbnail-prediction.png',
+};
+
+function previewJob(id) {
+  return jobs.find(job => job.id === id && ['done', 'updating'].includes(job.status));
+}
+
+function previewURL(job, layer) {
+  return `lakes-preview://scene/${job.id}/${path.basename(job.resultFolder)}/${layer}`;
+}
+
+ipcMain.handle('preview', (event, id, original) => {
+  authorized(event);
+  const job = previewJob(id);
+  return job ? previewURL(job, original === true ? 'thumbnail-base' : 'thumbnail-prediction') : null;
+});
+ipcMain.handle('preview-pair', (event, id) => {
+  authorized(event);
+  const job = previewJob(id);
+  return job ? { base: previewURL(job, 'base'), prediction: previewURL(job, 'prediction') } : null;
+});
+
+ipcMain.handle('save', async (event, id, format) => {
+  authorized(event);
+  const job = jobs.find(item => item.id === id && item.status === 'done');
+  if (!job || !Object.hasOwn(exportFiles, format)) return;
+  const { filePath } = await dialog.showSaveDialog(window, {
+    defaultPath: path.join(defaultDirectory('downloads'), path.parse(job.image).name + '_water.' + format),
+    filters: [{ name: { zip: 'Shapefile ZIP', png: 'PNG' }[format], extensions: [format] }],
+  });
+  if (!filePath || closing || !jobs.includes(job)) return;
+  if (active) throw new Error('请等当前任务完成后导出');
+  active = { id };
+  try {
+    await copyFile(await exportSource(job, format), filePath);
+  } finally {
+    active = undefined; void drain();
+  }
+  return true;
+});
+
+app.whenReady().then(async () => {
+  try {
+    const settings = JSON.parse(await readFile(directorySettingsPath(), 'utf8'));
+    for (const kind of Object.keys(directoryKinds)) {
+      if (typeof settings?.[kind] === 'string' && path.isAbsolute(settings[kind])) directories[kind] = settings[kind];
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('无法读取默认目录设置', error);
+  }
+  session = path.join(app.getPath('temp'), 'lakes-desktop-' + randomUUID());
+  await mkdir(session, { recursive: true });
+  protocol.handle('lakes-preview', request => {
+    const url = new URL(request.url);
+    const [, id, revision, layer, extra] = url.pathname.split('/');
+    const job = previewJob(id);
+    if (request.method !== 'GET' || url.host !== 'scene' || extra !== undefined ||
+        !job || revision !== path.basename(job.resultFolder) || !Object.hasOwn(previewFiles, layer)) {
+      return new Response(null, { status: 404 });
+    }
+    return net.fetch(pathToFileURL(path.join(job.resultFolder, previewFiles[layer])).href,
+      { signal: request.signal });
+  });
+  window = new BrowserWindow({
+    title: 'Lakes 水体预测', width: 1160, height: 780, minWidth: 680, minHeight: 540,
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  await window.loadFile(path.join(__dirname, 'index.html'));
+});
+app.on('window-all-closed', () => app.quit());
+app.on('before-quit', event => {
+  if (closing || !session) return;
+  event.preventDefault();
+  closing = true;
+  if (active) active.cancelled = true;
+  const stopped = [...children].map(child => new Promise(resolve => {
+    child.once('close', resolve);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }));
+  void Promise.all(stopped)
+    .then(() => rm(session, { recursive: true, force: true }))
+    .catch(console.error)
+    .finally(() => app.quit());
+});

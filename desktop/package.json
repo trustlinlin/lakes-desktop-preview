@@ -1,0 +1,69 @@
+{
+  "name": "lakes-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "org.lakes.desktop",
+    "productName": "Lakes",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "renderer.js",
+      "index.html",
+      "style.css"
+    ],
+    "extraResources": [
+      {
+        "from": "../src",
+        "to": "src",
+        "filter": [
+          "**/*.py"
+        ]
+      },
+      {
+        "from": ".",
+        "to": "workers",
+        "filter": [
+          "run_inference.py",
+          "export_result.py",
+          "inspect_model.py"
+          ,"rethreshold.py"
+        ]
+      },
+      {
+        "from": "../outputs/guizhou_E_aspp_teacher0985_x399_global_control/rgb_nir_slope/runs/seed_42/D_teacher_dense/best.pt",
+        "to": "weights/best.pt"
+      },
+      {
+        "from": "runtime",
+        "to": "runtime",
+        "filter": [
+          "bin/**",
+          "lib/**",
+          "pyvenv.cfg",
+          "Electron.app/**"
+        ]
+      }
+    ],
+    "mac": {
+      "target": "dmg"
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Science"
+    },
+    "electronDist": "runtime/Electron.app/Contents"
+  }
+}
