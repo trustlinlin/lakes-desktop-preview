@@ -357,9 +357,6 @@ async function selectModel(candidate) {
     inspection.once('close', resolve);
   });
   if (code !== 0 || !metadata) throw new Error(errors.join('').trim() || '模型格式或配置不受支持');
-  if (!metadata.input_bands.includes('slope_degrees') || metadata.input_bands.length !== 5) {
-    throw new Error('桌面推理要求模型包含 RGB、NIR 和坡度共五个输入通道');
-  }
   selectedWeights = candidate;
   selectedModelName = candidate.endsWith(path.sep + path.normalize(preferredModel)) || (!process.env.LAKES_WEIGHTS && candidate === weights) ? deliveryModelName : metadata.name;
   const model = { ...metadata, name: selectedModelName, path: candidate, threshold: selectedThreshold };

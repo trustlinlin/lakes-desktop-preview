@@ -1,4 +1,4 @@
-"""Single-scene desktop worker using the frozen southern delivery model."""
+"""Single-scene desktop worker using supported Lakes water models."""
 import argparse
 import hashlib
 import json
@@ -6,6 +6,17 @@ from pathlib import Path
 
 
 FEATURES = ["red", "green", "blue", "nir", "slope_degrees"]
+
+
+def validate_model(model):
+    from lake_workbench.models.features import feature_names
+
+    if model.model_type not in {"unet", "unet_aspp"}:
+        raise ValueError(f"桌面端暂不支持模型结构 {model.model_type}，请选择 U-Net 或 U-Net＋ASPP")
+    names = feature_names(model.config, model.in_channels)
+    if names != FEATURES:
+        raise ValueError(f"模型输入通道顺序应为 {', '.join(FEATURES)}，实际为 {', '.join(names)}")
+    return names
 
 
 def emit(**event):
@@ -19,7 +30,7 @@ def run(args):
 
     from lake_workbench.imagery.validity import valid_pixel_mask
     from lake_workbench.models.comparison import predict_tiled
-    from lake_workbench.models.features import aligned_slope, assemble_features, feature_names
+    from lake_workbench.models.features import aligned_slope, assemble_features
     from lake_workbench.models.preparation_progress import reporting
     from lake_workbench.models.runtime import load_model_checkpoint
     from lake_workbench.devices import device_name, resolve_device
@@ -31,9 +42,7 @@ def run(args):
     with args.weights.open("rb") as stream:
         model_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     model = load_model_checkpoint(args.weights, device=str(device))
-    names = feature_names(model.config, model.in_channels)
-    if names != FEATURES or model.model_type != "unet_aspp":
-        raise ValueError("权重模型结构或输入通道与交付配置不一致")
+    names = validate_model(model)
 
     emit(stage="input", message="正在检查影像网格和有效像元")
     with rasterio.open(args.image) as source:
