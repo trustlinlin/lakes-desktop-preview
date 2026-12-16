@@ -59,6 +59,9 @@ def run(args):
         valid = valid_pixel_mask(raw, source.nodatavals, source.read_masks())
         if not valid.any():
             raise ValueError("影像没有有效像元")
+        # Keep these pixels invalid in the output, but give the model finite
+        # optical input (zero DN, as used for padding outside the image).
+        np.nan_to_num(raw, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
         profile = dict(
             driver="GTiff", width=source.width, height=source.height, count=1,
             dtype="uint8", nodata=255, crs=source.crs, transform=source.transform,
