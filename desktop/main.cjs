@@ -93,18 +93,22 @@ function publish() {
   }
 }
 
-function worker(script, args, onProgress = () => {}) {
+function spawnWorker(script, args, terrain) {
   if (closing) throw new Error('应用正在退出');
-  const child = trackChild(spawn(python, [path.join(workerRoot, script), ...args], {
+  return trackChild(spawn(python, [path.join(workerRoot, script), ...args], {
     cwd: root,
     windowsHide: true,
     env: {
       ...process.env, PYTHONPATH: path.join(root, 'src'), PYTHONUTF8: '1',
       PYTHONDONTWRITEBYTECODE: '1',
-      LAKES_TERRAIN_DIR: defaultDirectory('dem'),
+      LAKES_TERRAIN_DIR: terrain,
     },
   }));
-  if (active) active.child = child;
+}
+
+function worker(script, args, onProgress = () => {}, owner = active) {
+  const child = spawnWorker(script, args, defaultDirectory('dem'));
+  if (owner) owner.child = child;
   let error = '';
   let workerError;
   const lines = createInterface({ input: child.stdout });
@@ -122,6 +126,92 @@ function worker(script, args, onProgress = () => {}) {
   });
 }
 
+const residentProcesses = new Map();
+
+function stopResidentWorker(state) {
+  if (state.stopping) return;
+  state.stopping = true;
+  clearTimeout(state.idle);
+  state.child.kill();
+}
+
+async function residentWorker(script, args, key, onProgress = () => {}) {
+  let state = residentProcesses.get(script);
+  if (state && (state.stopping || state.key !== key)) {
+    stopResidentWorker(state);
+    await state.closed;
+    state = undefined;
+  }
+  if (active.cancelled) return;
+
+  if (!state) {
+    const child = spawnWorker(script, ['--serve'], defaultDirectory('dem'));
+    state = { child, key, jobs: 0, stderr: '' };
+    residentProcesses.set(script, state);
+    state.closed = new Promise(resolve => {
+      child.once('close', () => {
+        if (residentProcesses.get(script) === state) residentProcesses.delete(script);
+        clearTimeout(state.idle);
+        state.request?.reject(new Error(state.request.error || state.stderr.trim() || '任务进程已停止'));
+        state.request = undefined;
+        resolve();
+      });
+    });
+    child.on('error', error => { state.stderr = error.message; });
+    child.stdin.on('error', error => {
+      state.stderr = error.message;
+      stopResidentWorker(state);
+    });
+    child.stderr.on('data', chunk => { state.stderr = (state.stderr + chunk.toString()).slice(-4096); });
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', line => {
+      let event;
+      try { event = JSON.parse(line); } catch { return; }
+      const request = state.request;
+      if (!request) return;
+      if (event.worker_complete === true) {
+        if (!event.ok) return; // Python exits. Wait for close before starting another task.
+        state.request = undefined;
+        request.peakRSS = Math.max(request.peakRSS, event.peak_rss_bytes ?? 0);
+        state.jobs++;
+        // Large results are allowed to finish, then their worker is released
+        // before the preview process allocates its own buffers.
+        const inference = script === 'run_inference.py';
+        if (state.jobs >= (inference ? 12 : 32) ||
+            request.peakRSS >= (inference ? 1024 : 512) * 1024 ** 2 ||
+            request.imagePixels >= 8_000_000) {
+          stopResidentWorker(state);
+          void state.closed.then(request.resolve);
+        } else {
+          state.idle = setTimeout(() => stopResidentWorker(state), 30_000);
+          state.idle.unref();
+          request.resolve();
+        }
+        return;
+      }
+      if (event.stage === 'error') request.error = event.message;
+      if (event.stage === 'done') request.imagePixels = event.image_pixels;
+      if (event.metrics?.peak_rss_bytes) request.peakRSS = Math.max(request.peakRSS, event.metrics.peak_rss_bytes);
+      request.onProgress(event);
+    });
+  }
+
+  clearTimeout(state.idle);
+  state.stderr = '';
+  active.child = state.child;
+  await new Promise((resolve, reject) => {
+    state.request = { resolve, reject, onProgress, peakRSS: 0 };
+    state.child.stdin.write(JSON.stringify(args) + '\n');
+  });
+  active.child = undefined;
+}
+
+function runInference(image, weights, threshold, output, device, onProgress) {
+  return residentWorker('run_inference.py', ['--image', image, '--weights', weights,
+    '--threshold', String(threshold), '--output', output, '--device', device],
+    JSON.stringify([defaultDirectory('dem'), device]), onProgress);
+}
+
 async function drain() {
   if (active || closing) return;
   const job = jobs.find(item => item.status === 'queued');
@@ -136,8 +226,7 @@ async function drain() {
     if (active.cancelled) return;
     job.stage = '准备输入';
     publish();
-    await worker('run_inference.py', ['--image', job.image, '--weights', job.weights,
-      '--threshold', String(job.threshold), '--output', job.folder, '--device', job.device], event => {
+    await runInference(job.image, job.weights, job.threshold, job.folder, job.device, event => {
       if (event.stage === 'device') { job.actualDevice = event.device; job.deviceName = event.device_name; }
       if (event.stage) job.stage = event.message || event.stage;
       if (event.message) job.message = event.message;
@@ -498,8 +587,7 @@ async function updateResult(job, threshold, newModel) {
       });
     } else {
       if (active.cancelled) return false;
-      await worker('run_inference.py', ['--image', job.image, '--weights', inference.weights,
-        '--threshold', String(threshold), '--output', staging, '--device', inference.device], event => {
+      await runInference(job.image, inference.weights, threshold, staging, inference.device, event => {
         if (event.stage === 'device') {
           actual.actualDevice = event.device;
           actual.deviceName = event.device_name;
@@ -543,11 +631,15 @@ async function updateResult(job, threshold, newModel) {
     publish();
   }
 }
-const exportFiles = { png: 'preview.png', zip: 'water.zip' };
+const exportFiles = { png: 'export-preview.png', zip: 'water.zip' };
 
 async function exportSource(job, format) {
   if (format === 'zip') await worker('export_result.py', ['shapefile', job.resultFolder]);
-  return path.join(job.resultFolder, exportFiles[format]);
+  const source = path.join(job.resultFolder, exportFiles[format]);
+  if (format === 'png' && !existsSync(source)) {
+    await worker('export_result.py', ['png', job.resultFolder, '--image', job.image, '--limit', '2048']);
+  }
+  return source;
 }
 
 ipcMain.handle('export-many', async (event, ids, format) => {
@@ -668,9 +760,12 @@ function currentPreview(job, folder, minimum) {
 }
 
 async function prepareResultPreview(job, folder) {
-  await worker('export_result.py', ['preview', folder, '--image', job.image, '--limit', '2048']);
-  // Finish the current display preview while this result still owns the worker slot.
-  for (let minimum = effectiveMinPixels(job); !active.cancelled && minimum > 1;) {
+  const initialMinimum = effectiveMinPixels(job);
+  await residentWorker('export_result.py', ['preview', folder, '--image', job.image, '--limit', '1536',
+    '--min-pixels', String(initialMinimum)]);
+  // A setting changed while the combined preview was running.
+  for (let minimum = effectiveMinPixels(job);
+    !active.cancelled && minimum !== initialMinimum;) {
     try {
       const marker = path.join(folder, 'display-' + minimum, 'thumbnail-prediction.png');
       if (!existsSync(marker)) await renderFilteredPreview(folder, minimum);
@@ -685,7 +780,7 @@ async function prepareResultPreview(job, folder) {
 }
 
 function renderFilteredPreview(folder, minimum) {
-  return worker('export_result.py', ['display', folder, '--min-pixels', String(minimum)]);
+  return residentWorker('export_result.py', ['display', folder, '--min-pixels', String(minimum)]);
 }
 
 function filteredPreview(job, folder, minimum) {
@@ -790,16 +885,14 @@ app.whenReady().then(async () => {
     if (layer.endsWith('prediction')) {
       const minimum = Number(url.searchParams.get('minimum') ?? 1);
       if (!currentPreview(job, revisionFolder, minimum)) return new Response(null, { status: 404 });
-      if (minimum > 1) {
-        try {
-          folder = await filteredPreview(job, revisionFolder, minimum);
-        } catch (error) {
-          console.error('无法生成掩膜显示预览', error);
-          return new Response(null, { status: 500 });
-        }
-        if (!currentPreview(job, revisionFolder, minimum) ||
-            !existsSync(path.join(folder, previewFiles[layer]))) return new Response(null, { status: 404 });
+      try {
+        folder = await filteredPreview(job, revisionFolder, minimum);
+      } catch (error) {
+        console.error('无法生成掩膜显示预览', error);
+        return new Response(null, { status: 500 });
       }
+      if (!currentPreview(job, revisionFolder, minimum) ||
+          !existsSync(path.join(folder, previewFiles[layer]))) return new Response(null, { status: 404 });
     }
     return net.fetch(pathToFileURL(path.join(folder, previewFiles[layer])).href,
       { signal: request.signal });

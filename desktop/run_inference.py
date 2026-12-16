@@ -238,10 +238,11 @@ def run(args):
         emit(stage="reference", pixel_differences=diff, valid_pixel_differences=valid_diff)
     measure("output")
     emit(stage="done", path=str(target), water_pixels=pixels,
-         valid_pixels=valid_pixels, area_m2=pixels * abs(profile["transform"].determinant))
+         valid_pixels=valid_pixels, image_pixels=profile["width"] * profile["height"],
+         area_m2=pixels * abs(profile["transform"].determinant))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True)
@@ -249,7 +250,7 @@ def main():
     parser.add_argument("--threshold", type=float, default=0.80)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     parser.add_argument("--reference", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 0 < args.threshold < 1:
         parser.error("阈值必须在 0 和 1 之间")
     try:
@@ -260,5 +261,16 @@ def main():
     return 0
 
 
+def serve():
+    # The terrain root is read at module import time. Each process serves one
+    # configured directory and device, and exits after a failed request.
+    for request in sys.stdin:
+        ok = main(json.loads(request)) == 0
+        emit(worker_complete=True, ok=ok)
+        if not ok:
+            return 1
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(serve() if sys.argv[1:] == ["--serve"] else main())

@@ -41,9 +41,10 @@ test('queued tasks retain their device; CPU retry affects only that task', async
     ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
   };
   const filtered = [];
+  let inferenceStarts = 0, previewStarts = 0;
   function spawn(_python, args) {
     const child = new EventEmitter();
-    child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough();
     child.kill = () => child.emit('close', 1);
     const emit = data => child.stdout.write(JSON.stringify(data) + '\n');
     const finish = code => { child.stdout.end(); child.stderr.end(); child.emit('close', code); };
@@ -55,16 +56,28 @@ test('queued tasks retain their device; CPU retry affects only that task', async
         ] }); finish(0);
       });
     } else if (args[0].endsWith('run_inference.py')) {
-      inferences.push({ args, emit, finish });
-    } else if (args[0].endsWith('export_result.py') && args[1] === 'display') {
-      const [, , folder, , minimum] = args;
-      filtered.push({ folder, minimum, async finish() {
-        const destination = path.join(folder, 'display-' + minimum);
-        await fs.mkdir(destination);
-        await fs.writeFile(path.join(destination, 'preview.png'), 'filtered');
-        await fs.writeFile(path.join(destination, 'thumbnail-prediction.png'), 'filtered thumbnail');
-        finish(0);
-      } });
+      assert.equal(args[1], '--serve');
+      inferenceStarts++;
+      child.stdin.on('data', data => {
+        inferences.push({ args: JSON.parse(data.toString()), emit, finish(code) {
+          if (code !== 0) finish(code);
+          else emit({ worker_complete: true, ok: true });
+        } });
+      });
+    } else if (args[0].endsWith('export_result.py') && args[1] === '--serve') {
+      previewStarts++;
+      child.stdin.on('data', data => {
+        const [kind, folder, ...options] = JSON.parse(data.toString());
+        const minimum = options.at(-1);
+        if (kind === 'preview') assert.equal(options[options.indexOf('--limit') + 1], '1536');
+        filtered.push({ folder, minimum, async finish() {
+          const destination = path.join(folder, 'display-' + minimum);
+          await fs.mkdir(destination);
+          await fs.writeFile(path.join(destination, 'preview.png'), 'filtered');
+          await fs.writeFile(path.join(destination, 'thumbnail-prediction.png'), 'filtered thumbnail');
+          emit({ worker_complete: true, ok: true });
+        } });
+      });
     } else { setImmediate(() => finish(0)); }
     return child;
   }
@@ -115,6 +128,7 @@ test('queued tasks retain their device; CPU retry affects only that task', async
   const response = await handlePreview(new Request(prediction));
   assert.equal(await response.text(), 'filtered');
   assert.equal(filtered.length, 2);
+  assert.equal(previewStarts, 1);
   await invoke('set-min-pixels', null, 100);
   assert.equal(inferences[2].args.at(-1), 'cpu');
   assert.equal((await invoke('get-devices')).selected, 'auto');
@@ -133,9 +147,38 @@ test('queued tasks retain their device; CPU retry affects only that task', async
   invoke('start-pending');
   await until(() => inferences.length === 4);
   assert.equal(inferences[3].args.at(-1), 'cpu');
+  assert.equal(inferenceStarts, 3);
   inferences[3].emit({ stage: 'done', area_m2: 100 });
   inferences[3].finish(0);
   await until(() => filtered.length === 4);
   await filtered[3].finish();
   await until(() => snapshot.every(job => job.status === 'done'));
+
+  for (const name of ['fourth.tif', 'fifth.tif', 'sixth.tif']) {
+    await fs.writeFile(path.join(temporary, name), '');
+    await invoke('enqueue-dropped', [path.join(temporary, name)]);
+  }
+  await until(() => inferences.length === 5);
+  assert.equal(inferenceStarts, 3);
+  await invoke('cancel', snapshot[3].id);
+  await until(() => inferences.length === 6);
+  assert.equal(snapshot[3].status, 'cancelled');
+  assert.equal(inferenceStarts, 4);
+  inferences[5].emit({ stage: 'done', area_m2: 100, image_pixels: 24_000_000 });
+  inferences[5].finish(0);
+  await until(() => filtered.length === 5);
+  await filtered[4].finish();
+  await until(() => inferences.length === 7);
+  assert.equal(inferenceStarts, 5);
+  inferences[6].finish(1);
+  await until(() => snapshot[5].status === 'failed');
+
+  await invoke('set-min-pixels', completed.id, 1);
+  const unfiltered = await invoke('preview-pair', completed.id);
+  const pending = handlePreview(new Request(unfiltered.prediction));
+  await until(() => filtered.length === 6);
+  assert.equal(filtered[5].minimum, '1');
+  await filtered[5].finish();
+  assert.equal(await (await pending).text(), 'filtered');
+  assert.equal(previewStarts, 1);
 });

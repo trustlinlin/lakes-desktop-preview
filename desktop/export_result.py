@@ -1,11 +1,13 @@
 """Render a bounded PNG preview and export native-grid water polygons."""
 import argparse
+import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
-def preview(image, mask_path, output, limit=2048):
+def read_preview(image, mask_path, limit):
     import numpy as np
     import rasterio
     from PIL import Image
@@ -22,7 +24,7 @@ def preview(image, mask_path, output, limit=2048):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Setting the shape on a NumPy array has been deprecated", category=DeprecationWarning)
             labels = mask.read(1, out_shape=size, resampling=Resampling.nearest)
-            optical = source.read(out_shape=(5, int(size[0]), int(size[1])), resampling=Resampling.nearest)
+            optical = source.read((1, 2, 3), out_shape=(3, *size), resampling=Resampling.nearest)
     valid = labels != 255
     channels = []
     for band in (2, 1, 0):
@@ -32,23 +34,55 @@ def preview(image, mask_path, output, limit=2048):
         channels.append((stretched * 255).astype(np.uint8))
     rgb = np.stack(channels, axis=-1)
     rgb[~valid] = (24, 30, 38)
-    base = Image.fromarray(rgb, mode="RGB")
-    if base.size != (int(size[1]), int(size[0])):
-        raise ValueError("RGB 底图与预测掩膜缩放后的尺寸不一致")
+    return Image.fromarray(rgb, mode="RGB"), labels
+
+
+def compose_prediction(base, water):
+    import numpy as np
+    from PIL import Image
+
+    overlay = np.zeros((base.height, base.width, 4), dtype=np.uint8)
+    overlay[water] = (25, 200, 255, 150)
+    return Image.alpha_composite(base.convert("RGBA"), Image.fromarray(overlay, mode="RGBA"))
+
+
+def save_prediction(prediction, destination):
+    from PIL import Image
+
+    destination.mkdir(exist_ok=True)
+    prediction.save(destination / "preview.png")
+    prediction.thumbnail((480, 480), Image.Resampling.LANCZOS)
+    thumbnail = destination / "thumbnail-prediction.tmp"
+    prediction.save(thumbnail, format="PNG")
+    thumbnail.replace(destination / "thumbnail-prediction.png")
+
+
+def preview(image, mask_path, output, limit=2048, minimum=1):
+    from PIL import Image
+
+    base, labels = read_preview(image, mask_path, limit)
     base.save(output / "base.png")
-    overlay = np.zeros((int(size[0]), int(size[1]), 4), dtype=np.uint8)
-    overlay[labels == 1] = (25, 200, 255, 150)
-    overlay_image = Image.fromarray(overlay, mode="RGBA")
-    if base.size != overlay_image.size:
-        raise ValueError("底图与水体覆盖图尺寸不一致")
-    prediction = Image.alpha_composite(base.convert("RGBA"), overlay_image)
-    prediction.save(output / "preview.png")
-    for name, picture in (("base", base), ("prediction", prediction)):
-        picture.thumbnail((480, 480), Image.Resampling.LANCZOS)
-        picture.save(output / f"thumbnail-{name}.png")
+    thumbnail = base.copy()
+    thumbnail.thumbnail((480, 480), Image.Resampling.LANCZOS)
+    thumbnail.save(output / "thumbnail-base.png")
+    if minimum == 1:
+        save_prediction(compose_prediction(base, labels == 1), output / "display-1")
+    else:
+        try:
+            display_preview(mask_path, output, minimum, base=base)
+        except Exception as error:
+            # Keep the base preview so a later display request can retry.
+            print(f"无法预生成掩膜显示预览：{error}", file=sys.stderr)
 
 
-def display_preview(mask_path, output, minimum):
+def export_png(image, mask_path, output, limit):
+    base, labels = read_preview(image, mask_path, limit)
+    temporary = output / "export-preview.tmp"
+    compose_prediction(base, labels == 1).save(temporary, format="PNG")
+    temporary.replace(output / "export-preview.png")
+
+
+def display_preview(mask_path, output, minimum, *, base=None):
     """Filter 4-connected water regions by native-grid pixel count."""
     from contextlib import ExitStack
 
@@ -58,8 +92,16 @@ def display_preview(mask_path, output, minimum):
     from rasterio.windows import Window
     from scipy import ndimage
 
-    with Image.open(output / "base.png") as image:
-        base = image.convert("RGBA")
+    if base is None:
+        with Image.open(output / "base.png") as image:
+            base = image.copy()
+    if minimum == 1:
+        from rasterio.enums import Resampling
+
+        with rasterio.open(mask_path) as mask:
+            labels = mask.read(1, out_shape=(base.height, base.width), resampling=Resampling.nearest)
+        save_prediction(compose_prediction(base, labels == 1), output / "display-1")
+        return
 
     overlay = np.zeros((base.height, base.width, 4), dtype=np.uint8)
     with rasterio.open(mask_path) as mask:
@@ -88,14 +130,8 @@ def display_preview(mask_path, output, minimum):
                     visible = sizes[labels[rows[row:row + 128, None], cols]] >= minimum
                     block[visible] = (25, 200, 255, 150)
 
-    prediction = Image.alpha_composite(base, Image.fromarray(overlay, mode="RGBA"))
-    destination = output / f"display-{minimum}"
-    destination.mkdir(exist_ok=True)
-    prediction.save(destination / "preview.png")
-    prediction.thumbnail((480, 480), Image.Resampling.LANCZOS)
-    prediction.save(destination / "thumbnail-prediction.tmp", format="PNG")
-    (destination / "thumbnail-prediction.tmp").replace(destination / "thumbnail-prediction.png")
-
+    prediction = Image.alpha_composite(base.convert("RGBA"), Image.fromarray(overlay, mode="RGBA"))
+    save_prediction(prediction, output / f"display-{minimum}")
 
 def shapefile(mask_path, output):
     import geopandas as gpd
@@ -131,22 +167,45 @@ def shapefile(mask_path, output):
         archive.replace(output / "water.zip")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("preview", "display", "shapefile"))
+    parser.add_argument("kind", choices=("preview", "display", "png", "shapefile"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--limit", type=int, default=2048)
     parser.add_argument("--min-pixels", type=int, default=1)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     mask_path = args.output / "mask.tif"
+    if args.kind in ("preview", "png") and args.image is None:
+        parser.error("preview and png require --image")
+    if args.min_pixels < 1:
+        parser.error("--min-pixels must be at least 1")
     if args.kind == "preview":
-        if args.image is None:
-            parser.error("preview requires --image")
-        preview(args.image, mask_path, args.output, limit=args.limit)
+        preview(args.image, mask_path, args.output, args.limit, args.min_pixels)
     elif args.kind == "display":
-        if args.min_pixels < 1:
-            parser.error("--min-pixels must be at least 1")
         display_preview(mask_path, args.output, args.min_pixels)
+    elif args.kind == "png":
+        export_png(args.image, mask_path, args.output, args.limit)
     else:
         shapefile(mask_path, args.output)
+
+
+def serve():
+    for request in sys.stdin:
+        try:
+            main(json.loads(request))
+        except (Exception, SystemExit) as error:
+            print(json.dumps({"stage": "error", "message": str(error)}), flush=True)
+            return 1
+        event = {"worker_complete": True, "ok": True}
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+            from resource import RUSAGE_SELF, getrusage
+
+            peak = getrusage(RUSAGE_SELF).ru_maxrss
+            event["peak_rss_bytes"] = peak if sys.platform == "darwin" else peak * 1024
+        print(json.dumps(event), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(serve() if sys.argv[1:] == ["--serve"] else main())
