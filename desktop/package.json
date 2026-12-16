@@ -8,7 +8,9 @@
     "dist": "electron-builder",
     "test": "node --test tests/device-settings.test.cjs tests/task-device.test.cjs tests/trial-data.test.cjs",
     "prepare:win": "powershell -NoProfile -File ./scripts/prepare-runtime.ps1",
-    "dist:win": "electron-builder --win --x64 --publish never"
+    "dist:win": "electron-builder --win --x64 --publish never",
+    "prepare:mac": "bash ./scripts/prepare-runtime-mac.sh",
+    "dist:mac": "electron-builder --mac dmg --arm64 --publish never"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -53,11 +55,11 @@
         "from": "../trial-data",
         "to": "trial-data",
         "filter": [
-          "**/*",
-          "!terrain/aligned_slope/**",
-          "!terrain/.locks/**",
-          "!terrain/copernicus_clips/**",
-          "!**/.DS_Store"
+          "models/GC_98.62.pt",
+          "models/GE_97.81.pt",
+          "imagery/guizhou_22588/S2A_MSIL1C_20250112.img",
+          "imagery/guizhou_22588/S2A_MSIL1C_20250112.hdr",
+          "terrain/copernicus_glo30/Copernicus_DSM_COG_10_N26_00_E105_00_DEM.tif"
         ]
       },
       {
@@ -72,7 +74,9 @@
     ],
     "mac": {
       "target": "dmg",
-      "icon": "assets/icon.icns"
+      "icon": "assets/icon.icns",
+      "artifactName": "Lakes-${version}-macOS-arm64.${ext}",
+      "hardenedRuntime": true
     },
     "win": {
       "target": [

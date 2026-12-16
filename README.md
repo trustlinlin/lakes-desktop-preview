@@ -6,7 +6,7 @@ Lakes 对本地五波段遥感影像进行水体分割。可导入文件或文�
 
 完整离线分发包为 `Lakes-0.1.0-Windows-x64-Offline.zip`。将整个 ZIP 解压后，保持 Setup EXE 和 `.nsis.7z` 数据归档在同一目录，双击 Setup 安装，然后启动 Lakes。请预留至少 25 GB 空闲磁盘空间用于解压、安装和临时文件。
 
-安装包包含完整 Python、PyTorch/CUDA 依赖、Visual C++ 运行库，以及 `trial-data` 中的两份权重、五组影像和 DEM。用户无需安装 Python、Node.js、uv 或 CUDA Toolkit，也无需手动配置试用目录。首次启动将 DEM 复制到用户配置目录，以便写入坡度缓存；模型和影像默认使用随应用安装的资料。
+安装包包含完整 Python、PyTorch/CUDA 依赖、Visual C++ 运行库，以及 `trial-data` 中的两份权重（GC_98.62 和 GE_97.81）、贵州 22588 影像和配套 DEM。用户无需安装 Python、Node.js、uv 或 CUDA Toolkit，也无需手动配置试用目录。首次启动将 DEM 复制到用户配置目录，以便写入坡度缓存；模型和影像默认使用随应用安装的资料。
 
 支持 Windows x64；没有可用 NVIDIA GPU 时默认使用 CPU。GPU 加速仍需系统中已有兼容 CUDA 12.9 的 NVIDIA 驱动，可在「设置 → 推理设备」检查可用性。安装器未做代码签名。此包可在 macOS 交叉构建，但 Windows 实机安装及 GPU 推理需在对应机器上验收。源码启动方式见下文。
 
@@ -89,14 +89,33 @@ $env:PYTHONPATH = "$PWD/src"
 npm --prefix desktop test
 ```
 
+## 安装包资料与 macOS 分发
+
+将下面的文件放入构建目录的 `trial-data/`，Mac 和 Windows 安装包共用这组资料。默认模型为 `GE_97.81`，可从顶部模型菜单切换到 `GC_98.62`。
+
+- `models/GC_98.62.pt` 为贵州全季 C 的 U-Net 权重，验证 IoU 98.62%。
+- `models/GE_97.81.pt` 为贵州 E 的 U-Net＋ASPP 权重，验证 IoU 97.81%。
+- `imagery/guizhou_22588/S2A_MSIL1C_20250112.img` 及同名 `.hdr`。
+- `terrain/copernicus_glo30/Copernicus_DSM_COG_10_N26_00_E105_00_DEM.tif`。
+
+坡度默认目录支持选择 `terrain`、`copernicus_glo30` 或包含地形数据的上级目录。桌面端使用本地坡度缓存和 DEM，缺少瓦片时会提示文件名。
+
+在 Apple Silicon Mac 上执行：
+
+```bash
+npm --prefix desktop ci
+npm --prefix desktop run prepare:mac
+npm --prefix desktop run dist:mac
+```
+
+对外分发时使用 Developer ID 签名并完成 Apple 公证。
+
 ## Windows 分发包
 
-在 Windows x64 上构建，先完成上述依赖安装并将完整试用资料解压到 `trial-data/`：
+在 Windows x64 上准备同一组安装包资料，再用 PowerShell 执行：
 
 ```powershell
-npm --prefix desktop run prepare:win
-npm --prefix desktop run dist:win
-./.venv/Scripts/python.exe desktop/scripts/package-offline.py
+powershell -NoProfile -File ./desktop/scripts/build-windows.ps1
 ```
 
 准备脚本将 uv 管理的完整 Python 3.12 复制到 `desktop/runtime/`，再通过含 wheel 地址和哈希的锁文件安装依赖，并从 Microsoft 官方安装器提取应用本地 Visual C++ DLL。若 `desktop/runtime/` 已存在，需先移到其他位置再重新准备。Windows 包使用 `runtime/python.exe`；完整试用资料和 worker 随应用分发，Electron 由 electron-builder 按平台获取。

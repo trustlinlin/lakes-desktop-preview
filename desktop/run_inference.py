@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -27,7 +28,39 @@ def emit(**event):
     print(json.dumps(event, ensure_ascii=True), flush=True)
 
 
+def resolve_terrain_directory(selected: Path) -> Path:
+    """Find the DEM directory and keep slope caches alongside it."""
+    tile_folder = "copernicus_glo30"
+    if selected.name.casefold() == tile_folder:
+        return selected.parent
+    if any((selected / name).is_dir() for name in (tile_folder, "aligned_slope", "copernicus_clips")):
+        return selected
+    project_terrain = selected / "data" / "terrain"
+    if (project_terrain / tile_folder).is_dir():
+        return project_terrain
+
+    # Look for a nearby terrain root without scanning an entire filesystem.
+    candidates = []
+    for directory, children, _ in os.walk(selected):
+        current = Path(directory)
+        depth = len(current.relative_to(selected).parts)
+        children[:] = sorted(name for name in children if not name.startswith("."))
+        if (current / tile_folder).is_dir():
+            candidates.append(current)
+            children.clear()
+        elif depth >= 3:
+            children.clear()
+
+    if len(candidates) > 1:
+        choices = "、".join(str(folder.relative_to(selected)) for folder in candidates)
+        raise ValueError(f"找到多个 DEM 目录，请选择要使用的地形目录：{choices}")
+    return candidates[0] if candidates else selected
+
+
 def run(args):
+    os.environ["LAKES_DEM_OFFLINE"] = "1"
+    if selected := os.environ.get("LAKES_TERRAIN_DIR"):
+        os.environ["LAKES_TERRAIN_DIR"] = str(resolve_terrain_directory(Path(selected)))
     import numpy as np
     import rasterio
     from affine import Affine

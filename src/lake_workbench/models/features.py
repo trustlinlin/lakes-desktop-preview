@@ -88,6 +88,14 @@ def dem_clip_path(lat: int, lon: int, bounds: tuple) -> Path:
     return TERRAIN_ROOT/'copernicus_clips'/f'{name}_{identity}.tif'
 
 
+def _require_dem_download_allowed(name: str) -> None:
+    if os.environ.get('LAKES_DEM_OFFLINE') == '1':
+        raise FileNotFoundError(
+            f'本地缺少可用的 DEM 瓦片 {name}.tif。请在坡度默认目录下的 '
+            f'copernicus_glo30 文件夹补齐瓦片。当前坡度目录：{TERRAIN_ROOT}'
+        )
+
+
 def dem_tile(lat: int, lon: int, bounds: tuple | None = None) -> Path:
     name=dem_name(lat,lon)
     target=TERRAIN_ROOT/'copernicus_glo30'/f'{name}.tif'
@@ -95,6 +103,7 @@ def dem_tile(lat: int, lon: int, bounds: tuple | None = None) -> Path:
     if existing:return existing
     if bounds is not None:
         return dem_clip(lat,lon,bounds)
+    _require_dem_download_allowed(name)
     with _DEM_LOCK:
         lock=_TILE_LOCKS.setdefault(str(target),threading.Lock())
     with lock, process_lock(TERRAIN_ROOT/'.locks'/f'{name}.download.lock'):
@@ -150,6 +159,7 @@ def dem_clip(lat:int,lon:int,bounds:tuple) -> Path:
     def usable():
         return target.exists() and _valid_dem(str(target),target.stat().st_mtime_ns,target.stat().st_size)
     if usable():return target
+    _require_dem_download_allowed(name)
     with _DEM_LOCK:
         lock=_TILE_LOCKS.setdefault(str(target),threading.Lock())
     with lock, process_lock(TERRAIN_ROOT/'.locks'/f'{name}.download.lock'):
@@ -231,7 +241,8 @@ def _slope_tiles(src, full_dem_tiles):
     west,south,east,north=transform_bounds(src.crs,'EPSG:4326',left-180,bottom-180,right+180,top+180,densify_pts=21)
     coordinates=[(lat,lon) for lat in range(math.floor(south),math.floor(north)+1)
                  for lon in range(math.floor(west),math.floor(east)+1)]
-    report('terrain_tiles', f'需要 {len(coordinates)} 块 DEM，正在检查缓存和下载', 0, len(coordinates))
+    status = '正在检查本地缓存' if os.environ.get('LAKES_DEM_OFFLINE') == '1' else '正在检查缓存和下载'
+    report('terrain_tiles', f'需要 {len(coordinates)} 块 DEM，{status}', 0, len(coordinates))
     tile_bounds = None if full_dem_tiles else (west, south, east, north)
     work=[(copy_context(),pair) for pair in coordinates]
     tiles=[]

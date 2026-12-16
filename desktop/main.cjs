@@ -16,7 +16,7 @@ const workerRoot = app.isPackaged ? path.join(root, 'workers') : __dirname;
 const python = process.env.LAKES_PYTHON || (app.isPackaged
   ? path.join(root, 'runtime', process.platform === 'win32' ? 'python.exe' : 'bin/python')
   : path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'));
-const weights = process.env.LAKES_WEIGHTS || (app.isPackaged ? path.join(root, 'trial-data', 'best.pt') : path.join(root,
+const weights = process.env.LAKES_WEIGHTS || (app.isPackaged ? path.join(root, 'trial-data', 'models', 'GE_97.81.pt') : path.join(root,
   'outputs/guizhou_E_aspp_teacher0985_x399_global_control/rgb_nir_slope/runs/seed_42/D_teacher_dense/best.pt'));
 const jobs = [];
 let window;
@@ -31,7 +31,8 @@ function trackChild(child) {
 }
 let session;
 let selectedWeights = weights;
-const deliveryModelName = '贵州 E · EfficientNet-B0＋ASPP＋U-Net Decoder · 四光谱＋坡度 · 最高验证 IoU 97.81%';
+const deliveryModelName = 'GE_97.81';
+const bundledModelNames = ['GC_98.62', 'GE_97.81'];
 const preferredModel = 'guizhou_E_teacher0985_IoU97.81/best.pt';
 const modelLabel = file => path.basename(file) === 'best.pt' && path.basename(path.dirname(file)).startsWith('guizhou_E_teacher')
   ? path.basename(path.dirname(file)) : path.basename(file);
@@ -331,6 +332,13 @@ async function listModels() {
     }
   }
   await scan(folder, 3);
+  for (const name of bundledModelNames) {
+    const file = path.join(trialData, 'models', name + '.pt');
+    if (!existsSync(file)) continue;
+    const existing = models.find(model => model.path === file);
+    if (existing) existing.name = name;
+    else models.push({ path: file, name });
+  }
   return models.sort((a, b) => a.name.localeCompare(b.name));
 }
 ipcMain.handle('list-models', async event => {
@@ -368,7 +376,10 @@ async function selectModel(candidate) {
   });
   if (code !== 0 || !metadata) throw new Error(errors.join('').trim() || '模型格式或配置不受支持');
   selectedWeights = candidate;
-  selectedModelName = candidate.endsWith(path.sep + path.normalize(preferredModel)) || (!process.env.LAKES_WEIGHTS && candidate === weights) ? deliveryModelName : metadata.name;
+  const bundledName = bundledModelNames.find(name => candidate === path.join(trialData, 'models', name + '.pt'));
+  const isDefaultModel = candidate.endsWith(path.sep + path.normalize(preferredModel)) ||
+    (!process.env.LAKES_WEIGHTS && candidate === weights);
+  selectedModelName = bundledName ?? (isDefaultModel ? deliveryModelName : metadata.name);
   const model = { ...metadata, name: selectedModelName, path: candidate, threshold: selectedThreshold };
   window.webContents.send('model', model);
   return model;
@@ -751,10 +762,13 @@ app.whenReady().then(async () => {
   if (app.isPackaged && !directories.dem && !process.env.LAKES_TERRAIN_DIR) {
     await prepareTrialTerrain(path.join(trialData, 'terrain'), defaultDirectory('dem'));
   }
-  if (!process.env.LAKES_WEIGHTS) {
+  if (!process.env.LAKES_WEIGHTS && !app.isPackaged) {
     const preferred = path.join(defaultDirectory('model'), preferredModel);
     if (await stat(preferred).then(info => info.isFile(), () => false)) {
       selectedWeights = preferred;
+      selectedModelName = deliveryModelName;
+    } else if (existsSync(path.join(trialData, 'models', 'GE_97.81.pt'))) {
+      selectedWeights = path.join(trialData, 'models', 'GE_97.81.pt');
       selectedModelName = deliveryModelName;
     } else if (existsSync(path.join(trialData, 'best.pt'))) {
       selectedWeights = path.join(trialData, 'best.pt');
