@@ -77,10 +77,20 @@ async function renderPreview() {
     showResultThreshold(job.threshold);
   }
   for (const id of ['original', 'png', 'zip', 'fit', 'zoom-in', 'zoom-out', 'apply-threshold']) byId(id).disabled = !ready;
-  byId('result-threshold').disabled = byId('apply-threshold').disabled = job?.status !== 'done';
+  for (const id of ['result-threshold', 'apply-threshold', 'rerun', 'png', 'zip']) {
+    byId(id).disabled = job?.status !== 'done';
+  }
   byId('placeholder').hidden = ready;
   byId('image-stack').hidden = !ready;
-  const key = ready ? `${job.id}:${job.threshold}` : '';
+  const minimum = byId('scene-min-pixels');
+  minimum.disabled = !ready;
+  minimum.placeholder = ready ? '跟随全局（' + job.minPixels + '）' : '跟随全局';
+  if (minimum.dataset.job !== job?.id || document.activeElement !== minimum) {
+    minimum.value = job?.minPixelsOverride ?? '';
+  }
+  minimum.dataset.job = job?.id ?? '';
+  byId('reset-min-pixels').disabled = !ready || job.minPixelsOverride == null;
+  const key = ready ? [job.id, job.previewRevision, job.minPixels].join(':') : '';
   if (key === rendered) return;
   rendered = key;
   const token = ++request;
@@ -163,7 +173,7 @@ function render() {
 }
 function updateBulk() {
   const count = checkedJobs.size;
-  for (const id of ['bulk-png', 'bulk-zip']) {
+  for (const id of ['bulk-rerun', 'bulk-png', 'bulk-zip']) {
     byId(id).disabled = !jobs.some(job => checkedJobs.has(job.id) && job.status === 'done');
   }
   byId('bulk-remove').disabled = count === 0;
@@ -275,6 +285,32 @@ byId('threshold').onchange = () => safe(async () => {
   const value = await window.lakes.setThreshold(byId('threshold').value);
   showDefaultThreshold(value);
 });
+byId('global-min-pixels').onchange = event => safe(async () => {
+  const input = event.target;
+  try { input.value = await window.lakes.setMinPixels(null, input.value); }
+  catch (error) { input.value = input.defaultValue; throw error; }
+  input.defaultValue = input.value;
+});
+byId('scene-min-pixels').onchange = event => safe(async () => {
+  const input = event.target;
+  const job = jobs.find(item => item.id === selected);
+  if (!job) return;
+  try {
+    if (!input.validity.valid) throw new Error('最小面积请输入大于等于 1 的整数');
+    await window.lakes.setMinPixels(job.id, input.value || null);
+  }
+  catch (error) { input.value = job.minPixelsOverride ?? ''; throw error; }
+});
+byId('reset-min-pixels').onclick = () => safe(async () => {
+  const id = selected;
+  await window.lakes.setMinPixels(id, null);
+  if (selected === id) byId('scene-min-pixels').value = '';
+});
+byId('preview').addEventListener('error', () => {
+  if (byId('preview').hasAttribute('src')) {
+    byId('notice').textContent = '掩膜预览加载失败，请切换影像后重试。';
+  }
+});
 byId('start-pending').onclick = () => safe(async () => {
   const count = await window.lakes.startPending();
   byId('scan-summary').hidden = true;
@@ -363,6 +399,16 @@ for (const format of ['png', 'zip']) {
   byId('bulk-' + format).onclick = () => safe(() => exportBatch([...checkedJobs], format));
 }
 byId('retry-export').onclick = () => safe(() => exportBatch(failedExports.ids, failedExports.format));
+function showRerunResult({ completed, failed, cancelled }) {
+  const summary = '重新生成完成 ' + completed + ' 张，失败 ' + failed.length + ' 张，取消 ' + cancelled + ' 张。';
+  byId('notice').textContent = [summary, ...failed.map(item => item.name + ' · ' + item.message)].join('\n');
+}
+byId('rerun').onclick = () => safe(async () => {
+  showRerunResult(await window.lakes.rerun(selected));
+});
+byId('bulk-rerun').onclick = () => safe(async () => {
+  showRerunResult(await window.lakes.rerunMany([...checkedJobs]));
+});
 byId('apply-threshold').onclick = () => safe(async () => {
   const id = selected;
   const updated = await window.lakes.rethreshold(id, byId('result-threshold').value);
@@ -447,7 +493,7 @@ function renderAlbum() {
   const previous = new Map([...albumGrid.children].map(card => [card.dataset.key, card]));
   const cards = ready.slice(albumPage * size, (albumPage + 1) * size).map(job => {
     const lastViewed = job.id === lastViewedImage;
-    const key = `${job.id}:${job.threshold}:${original}:${lastViewed}`;
+    const key = [job.id, job.previewRevision, original, lastViewed, original ? 1 : job.minPixels].join(':');
     if (previous.has(key)) return previous.get(key);
     const card = document.createElement('button');
     card.className = 'album-card';

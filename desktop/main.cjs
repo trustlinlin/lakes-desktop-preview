@@ -37,6 +37,10 @@ const modelLabel = file => path.basename(file) === 'best.pt' && path.basename(pa
   ? path.basename(path.dirname(file)) : path.basename(file);
 let selectedModelName = process.env.LAKES_WEIGHTS ? modelLabel(weights) : deliveryModelName;
 let selectedThreshold = 0.8;
+let globalMinPixels = 100;
+let filterQueue = Promise.resolve();
+const pendingFilters = new Map();
+const effectiveMinPixels = job => job.minPixelsOverride ?? globalMinPixels;
 let directories = {};
 const trialData = path.join(root, 'trial-data');
 const trialDirectory = (name, fallback) => {
@@ -78,8 +82,13 @@ const deviceSettings = createDeviceSettings({
 
 function publish() {
   if (window && !window.isDestroyed()) {
-    window.webContents.send('jobs', jobs.map(({ id, image, status, message, area, stage, modelName, threshold, resumeStatus, device, actualDevice, deviceName }) =>
-      ({ id, image, name: path.basename(image), status, message, area, stage, modelName, threshold, resumeStatus, device, actualDevice, deviceName })));
+    window.webContents.send('jobs', jobs.map(job => {
+      const { id, image, status, message, area, stage, modelName, threshold, resumeStatus, device,
+        actualDevice, deviceName, minPixelsOverride } = job;
+      return { id, image, name: path.basename(image), status, message, area, stage, modelName,
+        threshold, resumeStatus, device, actualDevice, deviceName, minPixelsOverride,
+        minPixels: effectiveMinPixels(job), previewRevision: job.resultFolder && path.basename(job.resultFolder) };
+    }));
   }
 }
 
@@ -391,52 +400,121 @@ ipcMain.handle('remove', async (event, id) => {
 ipcMain.handle('remove-many', async (event, ids) => {
   authorized(event);
   const removable = jobs.filter(job => ids.includes(job.id) && active?.id !== job.id);
+  let removed = 0;
   for (const job of removable) {
-    jobs.splice(jobs.indexOf(job), 1);
+    const index = jobs.indexOf(job);
+    if (index < 0 || active?.id === job.id) continue;
+    jobs.splice(index, 1);
+    removed++;
     await rm(job.folder, { recursive: true, force: true });
   }
   publish();
-  return removable.length;
+  return removed;
 });
 ipcMain.handle('rethreshold', async (event, id, threshold) => {
   authorized(event);
   if (active) throw new Error('当前有任务运行，请等待队列空闲后再调整阈值');
   const job = jobs.find(item => item.id === id && item.status === 'done');
   if (!job) throw new Error('请选择已完成的影像');
-  threshold = Number(threshold);
+  active = { id, cancelled: false };
+  try {
+    return await updateResult(job, Number(threshold));
+  } finally {
+    active = undefined;
+    publish();
+    void drain();
+  }
+});
+
+ipcMain.handle('rerun', (event, id) => rerunResults(event, [id]));
+ipcMain.handle('rerun-many', (event, ids) => rerunResults(event, ids));
+
+async function rerunResults(event, ids) {
+  authorized(event);
+  if (closing || active) throw new Error('当前有任务运行，请等待队列空闲后再重新生成');
+  const selected = new Set(ids);
+  const batch = jobs.filter(job => selected.has(job.id) && job.status === 'done');
+  if (!batch.length) throw new Error('请选择已完成的影像');
+  const inference = { weights: selectedWeights, modelName: selectedModelName, device: deviceSettings.selected };
+  const result = { completed: 0, failed: [], cancelled: 0 };
+  active = { id: batch[0].id, cancelled: false };
+  try {
+    for (const job of batch) {
+      if (active.cancelled || closing) break;
+      if (!jobs.includes(job)) continue;
+      active.id = job.id;
+      active.child = undefined;
+      try {
+        if (await updateResult(job, job.threshold, inference)) result.completed++;
+      } catch (error) {
+        result.failed.push({ name: path.basename(job.image), message: error.message });
+      }
+    }
+    result.cancelled = batch.length - result.completed - result.failed.length;
+    return result;
+  } finally {
+    active = undefined;
+    publish();
+    void drain();
+  }
+}
+
+async function updateResult(job, threshold, newModel) {
+  const rerun = Boolean(newModel);
   if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1) throw new Error('阈值必须介于 0 和 1 之间');
   const previous = job.resultFolder;
   const staging = path.join(job.folder, randomUUID());
-  active = { id, cancelled: false };
   let area = job.area;
-  job.status = 'updating'; job.stage = '按新阈值重新生成'; job.message = '';
+  const inference = newModel ?? { weights: job.weights, device: job.actualDevice || job.device };
+  const actual = {};
+  job.status = 'updating';
+  job.stage = rerun ? '正在重新生成' : '按新阈值重新生成';
+  job.message = '';
   publish();
   try {
     await mkdir(staging);
     const probability = job.probability || path.join(previous, 'probability.npy');
-    if (await stat(probability).then(() => true, error => {
+    if (active.cancelled) return false;
+    if (!rerun && await stat(probability).then(() => true, error => {
       if (error.code === 'ENOENT') return false;
       throw error;
     })) {
       await copyFile(path.join(previous, 'mask.tif'), path.join(staging, 'mask.tif'));
+      if (active.cancelled) return false;
       await worker('rethreshold.py', ['--folder', staging, '--probability', probability, '--threshold', String(threshold)], event => {
         if (event.stage === 'done') area = event.area_m2;
       });
     } else {
-      await worker('run_inference.py', ['--image', job.image, '--weights', job.weights,
-        '--threshold', String(threshold), '--output', staging, '--device', job.actualDevice || job.device], event => {
+      if (active.cancelled) return false;
+      await worker('run_inference.py', ['--image', job.image, '--weights', inference.weights,
+        '--threshold', String(threshold), '--output', staging, '--device', inference.device], event => {
+        if (event.stage === 'device') {
+          actual.actualDevice = event.device;
+          actual.deviceName = event.device_name;
+        }
         if (event.stage === 'done') area = event.area_m2;
+        if (rerun && event.message && event.stage !== 'error') {
+          job.stage = event.message;
+          publish();
+        }
       });
     }
     if (active.cancelled) return false;
     await worker('export_result.py', ['preview', staging, '--image', job.image, '--limit', '2048']);
     if (active.cancelled) return false;
-    if (await stat(path.join(staging, 'probability.npy')).then(() => true, () => false)) {
+    const hasProbability = await stat(path.join(staging, 'probability.npy')).then(() => true, error => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    });
+    if (active.cancelled) return false;
+    if (rerun && !hasProbability) throw new Error('重新生成结果时缺少概率文件');
+    if (hasProbability) {
       job.probability = path.join(staging, 'probability.npy');
     } else if (previous === job.folder) {
       // The first result also owns the probability array shared by later revisions.
       job.probability = probability;
     }
+    if (rerun) Object.assign(job, inference, actual);
     job.resultFolder = staging;
     job.threshold = threshold;
     job.area = area;
@@ -450,9 +528,9 @@ ipcMain.handle('rethreshold', async (event, id, threshold) => {
     else if (previous !== job.folder && !job.probability?.startsWith(previous + path.sep)) {
       await rm(previous, { recursive: true, force: true }).catch(console.error);
     }
-    active = undefined; publish(); void drain();
+    publish();
   }
-});
+}
 const exportFiles = { png: 'preview.png', zip: 'water.zip' };
 
 async function exportSource(job, format) {
@@ -557,8 +635,53 @@ function previewJob(id) {
   return jobs.find(job => job.id === id && ['done', 'updating'].includes(job.status));
 }
 
+ipcMain.handle('set-min-pixels', (event, id, value) => {
+  authorized(event);
+  const minimum = value === null ? null : Number(value);
+  if ((id === null || minimum !== null) && (!Number.isSafeInteger(minimum) || minimum < 1)) {
+    throw new Error('最小面积请输入大于等于 1 的整数');
+  }
+  if (id === null) globalMinPixels = minimum;
+  else {
+    const job = previewJob(id);
+    if (!job) throw new Error('请选择已完成的影像');
+    job.minPixelsOverride = minimum;
+  }
+  publish();
+  return minimum;
+});
+
+function currentPreview(job, folder, minimum) {
+  return !closing && previewJob(job.id)?.resultFolder === folder && effectiveMinPixels(job) === minimum;
+}
+
+function filteredPreview(job, folder, minimum) {
+  const destination = path.join(folder, 'display-' + minimum);
+  if (!pendingFilters.has(destination)) {
+    const task = filterQueue.then(async () => {
+      if (existsSync(path.join(destination, 'thumbnail-prediction.png'))) return;
+      while (active && currentPreview(job, folder, minimum)) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (!currentPreview(job, folder, minimum)) return;
+      active = { id: job.id };
+      try {
+        await worker('export_result.py', ['display', folder, '--min-pixels', String(minimum)]);
+      } finally {
+        active = undefined;
+        void drain();
+      }
+    }).finally(() => pendingFilters.delete(destination));
+    filterQueue = task.catch(() => {});
+    pendingFilters.set(destination, task);
+  }
+  return pendingFilters.get(destination).then(() => destination);
+}
+
 function previewURL(job, layer) {
-  return `lakes-preview://scene/${job.id}/${path.basename(job.resultFolder)}/${layer}`;
+  const url = new URL('lakes-preview://scene/' + job.id + '/' + path.basename(job.resultFolder) + '/' + layer);
+  if (layer.endsWith('prediction')) url.searchParams.set('minimum', effectiveMinPixels(job));
+  return url.href;
 }
 
 ipcMain.handle('preview', (event, id, original) => {
@@ -618,7 +741,7 @@ app.whenReady().then(async () => {
   }
   session = path.join(app.getPath('temp'), 'lakes-desktop-' + randomUUID());
   await mkdir(session, { recursive: true });
-  protocol.handle('lakes-preview', request => {
+  protocol.handle('lakes-preview', async request => {
     const url = new URL(request.url);
     const [, id, revision, layer, extra] = url.pathname.split('/');
     const job = previewJob(id);
@@ -626,7 +749,23 @@ app.whenReady().then(async () => {
         !job || revision !== path.basename(job.resultFolder) || !Object.hasOwn(previewFiles, layer)) {
       return new Response(null, { status: 404 });
     }
-    return net.fetch(pathToFileURL(path.join(job.resultFolder, previewFiles[layer])).href,
+    const revisionFolder = job.resultFolder;
+    let folder = revisionFolder;
+    if (layer.endsWith('prediction')) {
+      const minimum = Number(url.searchParams.get('minimum') ?? 1);
+      if (!currentPreview(job, revisionFolder, minimum)) return new Response(null, { status: 404 });
+      if (minimum > 1) {
+        try {
+          folder = await filteredPreview(job, revisionFolder, minimum);
+        } catch (error) {
+          console.error('无法生成掩膜显示预览', error);
+          return new Response(null, { status: 500 });
+        }
+        if (!currentPreview(job, revisionFolder, minimum) ||
+            !existsSync(path.join(folder, previewFiles[layer]))) return new Response(null, { status: 404 });
+      }
+    }
+    return net.fetch(pathToFileURL(path.join(folder, previewFiles[layer])).href,
       { signal: request.signal });
   });
   window = new BrowserWindow({

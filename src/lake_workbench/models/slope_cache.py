@@ -1,4 +1,5 @@
 """Terrain cache identities depend on spatial grids, never optical acquisition dates."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -33,3 +34,20 @@ def promote_legacy(cache,legacy):
     # Existing grid entry wins. Hard linking adds no array storage and keeps old paths.
     try:os.link(legacy,cache)
     except FileExistsError:pass
+
+
+@contextmanager
+def mapped_slope_output(cache, shape):
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.' + cache.stem + '.', suffix='.tmp', dir=cache.parent)
+    os.close(fd)
+    try:
+        slope = np.lib.format.open_memmap(name, mode='w+', dtype=np.float32, shape=shape)
+        try:
+            yield slope
+            slope.flush()
+        finally:
+            slope._mmap.close()
+        os.replace(name, cache)
+    finally:
+        Path(name).unlink(missing_ok=True)

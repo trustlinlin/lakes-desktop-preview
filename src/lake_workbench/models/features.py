@@ -23,7 +23,7 @@ from rasterio.windows import Window, from_bounds, transform as window_transform
 from scipy import ndimage
 
 from lake_workbench.paths import PROJECT_ROOT, TERRAIN_ROOT
-from lake_workbench.models.slope_cache import METHOD, slope_cache_paths, publish_slope, promote_legacy
+from lake_workbench.models.slope_cache import METHOD, slope_cache_paths, publish_slope, promote_legacy, mapped_slope_output
 from lake_workbench.workspaces.file_lock import process_lock
 
 OPTICAL = ['blue','green','red','nir','swir1']
@@ -67,7 +67,7 @@ def assemble_features(optical: np.ndarray, names: list[str], slope: np.ndarray |
             bands.append(slope)
         else:
             bands.append(optical[OPTICAL.index(name)])
-    return np.stack(bands).astype('float32')
+    return np.stack(bands, dtype=np.float32)
 
 
 def dem_name(lat: int, lon: int) -> str:
@@ -197,20 +197,7 @@ def dem_clip(lat:int,lon:int,bounds:tuple) -> Path:
 
 def aligned_slope(path: Path, valid: np.ndarray, *, full_dem_tiles: bool = False) -> tuple[np.ndarray,dict]:
     with rasterio.open(path) as src:
-        if not src.crs or not src.crs.is_projected or src.crs.linear_units != 'metre':
-            raise ValueError('坡度比较目前需要米制投影影像')
-        left,bottom,right,top=src.bounds
-        west,south,east,north=transform_bounds(src.crs,'EPSG:4326',left-180,bottom-180,right+180,top+180,densify_pts=21)
-        coordinates=[(lat,lon) for lat in range(math.floor(south),math.floor(north)+1)
-                     for lon in range(math.floor(west),math.floor(east)+1)]
-        report('terrain_tiles', f'需要 {len(coordinates)} 块 DEM，正在检查缓存和下载', 0, len(coordinates))
-        tile_bounds = None if full_dem_tiles else (west, south, east, north)
-        work=[(copy_context(),pair) for pair in coordinates]
-        tiles=[]
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for tile in pool.map(lambda item:item[0].run(dem_tile,*item[1],bounds=tile_bounds),work):
-                tiles.append(tile)
-                report('terrain_tiles', f'DEM 瓦片已就绪 {len(tiles)}/{len(coordinates)}', len(tiles), len(coordinates))
+        tiles = _slope_tiles(src, full_dem_tiles)
         cache,legacy=slope_cache_paths(src,path,tiles)
         with process_lock(TERRAIN_ROOT/'.locks'/f'{cache.stem}.lock'):
             if cache.exists():
@@ -224,21 +211,7 @@ def aligned_slope(path: Path, valid: np.ndarray, *, full_dem_tiles: bool = False
                 promote_legacy(cache,legacy)
             else:
                 report('terrain_slope', '正在重投影 DEM、计算 30 米坡度并对齐影像')
-                step=30.
-                x0,y0=math.floor(left/step)*step-90,math.ceil(top/step)*step+90
-                w,h=math.ceil((right-x0)/step)+3,math.ceil((y0-bottom)/step)+3
-                coarse_transform=from_origin(x0,y0,step,step)
-                heights=np.full((h,w),np.nan,dtype='float32')
-                for tile in tiles:
-                    with rasterio.open(tile) as dem:
-                        reproject(rasterio.band(dem,1),heights,src_transform=dem.transform,src_crs=dem.crs,
-                                  src_nodata=dem.nodata,dst_transform=coarse_transform,dst_crs=src.crs,
-                                  dst_nodata=np.nan,init_dest_nodata=False,resampling=Resampling.bilinear)
-                kernel=np.array([[-1,0,1],[-2,0,2],[-1,0,1]],dtype='float32')
-                dx=ndimage.correlate(heights,kernel,mode='nearest')/(8*step)
-                dy=ndimage.correlate(heights,kernel.T,mode='nearest')/(8*step)
-                coarse=np.degrees(np.arctan(np.hypot(dx,dy))).astype('float32')
-                coarse[~ndimage.binary_erosion(np.isfinite(heights),structure=np.ones((3,3)))]=np.nan
+                coarse, coarse_transform = _coarse_slope(src, tiles)
                 slope=np.full(src.shape,np.nan,dtype='float32')
                 reproject(coarse,slope,src_transform=coarse_transform,src_crs=src.crs,src_nodata=np.nan,
                           dst_transform=src.transform,dst_crs=src.crs,dst_nodata=np.nan,resampling=Resampling.bilinear)
@@ -249,3 +222,61 @@ def aligned_slope(path: Path, valid: np.ndarray, *, full_dem_tiles: bool = False
             raise ValueError('坡度未覆盖全部有效影像像素，不能缩小评分范围来比较')
         report('terrain_done', '坡度已就绪，覆盖全部有效影像像素', 1, 1)
         return np.nan_to_num(slope,nan=0.),dict(method=METHOD,source_tiles=[p.name for p in tiles],valid_coverage=1.)
+
+
+def _slope_tiles(src, full_dem_tiles):
+    if not src.crs or not src.crs.is_projected or src.crs.linear_units != 'metre':
+        raise ValueError('坡度比较目前需要米制投影影像')
+    left,bottom,right,top=src.bounds
+    west,south,east,north=transform_bounds(src.crs,'EPSG:4326',left-180,bottom-180,right+180,top+180,densify_pts=21)
+    coordinates=[(lat,lon) for lat in range(math.floor(south),math.floor(north)+1)
+                 for lon in range(math.floor(west),math.floor(east)+1)]
+    report('terrain_tiles', f'需要 {len(coordinates)} 块 DEM，正在检查缓存和下载', 0, len(coordinates))
+    tile_bounds = None if full_dem_tiles else (west, south, east, north)
+    work=[(copy_context(),pair) for pair in coordinates]
+    tiles=[]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for tile in pool.map(lambda item:item[0].run(dem_tile,*item[1],bounds=tile_bounds),work):
+            tiles.append(tile)
+            report('terrain_tiles', f'DEM 瓦片已就绪 {len(tiles)}/{len(coordinates)}', len(tiles), len(coordinates))
+    return tiles
+
+
+def _coarse_slope(src, tiles):
+    left, bottom, right, top = src.bounds
+    step=30.
+    x0,y0=math.floor(left/step)*step-90,math.ceil(top/step)*step+90
+    w,h=math.ceil((right-x0)/step)+3,math.ceil((y0-bottom)/step)+3
+    coarse_transform=from_origin(x0,y0,step,step)
+    heights=np.full((h,w),np.nan,dtype='float32')
+    for tile in tiles:
+        with rasterio.open(tile) as dem:
+            reproject(rasterio.band(dem,1),heights,src_transform=dem.transform,src_crs=dem.crs,
+                      src_nodata=dem.nodata,dst_transform=coarse_transform,dst_crs=src.crs,
+                      dst_nodata=np.nan,init_dest_nodata=False,resampling=Resampling.bilinear)
+    kernel=np.array([[-1,0,1],[-2,0,2],[-1,0,1]],dtype='float32')
+    dx=ndimage.correlate(heights,kernel,mode='nearest')/(8*step)
+    dy=ndimage.correlate(heights,kernel.T,mode='nearest')/(8*step)
+    coarse=np.degrees(np.arctan(np.hypot(dx,dy))).astype('float32')
+    coarse[~ndimage.binary_erosion(np.isfinite(heights),structure=np.ones((3,3)))]=np.nan
+    return coarse, coarse_transform
+
+
+def prepare_slope_cache(src, path, validate_new_slope):
+    tiles = _slope_tiles(src, full_dem_tiles=True)
+    cache, legacy = slope_cache_paths(src, path, tiles)
+    with process_lock(TERRAIN_ROOT / '.locks' / f'{cache.stem}.lock'):
+        if cache.exists():
+            report('terrain_cache', '正在复用同一地理网格的坡度缓存')
+            return cache
+        if legacy.exists():
+            # The caller checks coverage for each strip of usable imagery.
+            return legacy
+        report('terrain_slope', '正在重投影 DEM、计算 30 米坡度并对齐影像')
+        coarse, transform = _coarse_slope(src, tiles)
+        with mapped_slope_output(cache, src.shape) as slope:
+            reproject(coarse, slope, src_transform=transform, src_crs=src.crs, src_nodata=np.nan,
+                      dst_transform=src.transform, dst_crs=src.crs, dst_nodata=np.nan,
+                      resampling=Resampling.bilinear)
+            validate_new_slope(slope)
+    return cache

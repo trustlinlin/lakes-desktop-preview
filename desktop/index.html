@@ -15,6 +15,7 @@
   <button id="select" class="primary">选择影像</button>
   <button id="select-folder">导入文件夹</button>
   <label>全局阈值（新导入影像） <input id="threshold" type="range" min="0.01" max="0.99" step="0.01" value="0.80"><output id="threshold-value" for="threshold">0.80</output></label>
+  <label>全局最小水体（像元） <input id="global-min-pixels" type="number" min="1" step="1" value="100"></label>
   <button id="open-settings">设置</button>
   </div>
 </header>
@@ -23,7 +24,7 @@
     <h2>影像队列</h2><p id="queue-summary">共 0 张</p>
     <p id="scan-summary" role="status" hidden></p>
     <div class="queue-actions"><button id="start-pending" class="primary" hidden>开始推理</button><button id="cancel-all" class="danger" disabled>取消全部任务</button><button id="resume-all" hidden>恢复执行</button></div>
-    <div class="queue-actions"><label><input id="select-all" type="checkbox"> 全选</label><button id="bulk-png">下载 PNG</button><button id="bulk-zip">下载 Shapefile ZIP</button><button id="bulk-remove">移除</button></div>
+    <div class="queue-actions"><label><input id="select-all" type="checkbox"> 全选</label><button id="bulk-rerun" disabled>重新生成</button><button id="bulk-png">下载 PNG</button><button id="bulk-zip">下载 Shapefile ZIP</button><button id="bulk-remove">移除</button></div>
     <p id="empty">选择或拖入一个或多个五波段影像。ENVI 的 .img 需配套同名 .hdr。</p>
     <ul id="queue"></ul>
   </aside>
@@ -34,11 +35,16 @@
       <div><h2 id="result">推理结果</h2><p id="details"></p></div>
       <label><input id="original" type="checkbox" disabled> 查看原图（按住 Control）</label>
       <button id="zoom-out" disabled aria-label="缩小">−</button><span id="zoom-label">适合窗口</span><button id="zoom-in" disabled aria-label="放大">＋</button><button id="fit" disabled>适合窗口</button>
+      <button id="rerun" disabled>重新生成</button>
       <button id="png" disabled>保存 PNG</button>
       <button id="zip" disabled>保存 Shapefile ZIP</button>
     </div>
     <div class="viewport" id="viewport" tabindex="0" aria-label="影像预览，滚轮缩放，拖动平移"><p id="placeholder">预测完成后可在这里查看水体范围。</p><div class="image-stack" id="image-stack" hidden><img id="base-preview" alt="当前影像原图"><img id="preview" alt="当前影像的水体预测预览"></div><button id="previous-image" class="image-arrow" aria-label="上一张影像">‹</button><button id="next-image" class="image-arrow" aria-label="下一张影像">›</button><div id="drop-hint" hidden>松开鼠标，加入影像队列</div></div>
     <div class="settings result-controls"><label>单图阈值 <input id="result-threshold" type="range" min="0.01" max="0.99" step="0.01" value="0.80"><output id="result-threshold-value" for="result-threshold">0.80</output></label><button id="apply-threshold" disabled>仅更新这张</button></div>
+    <div class="settings result-controls">
+      <label>单图最小水体（像元） <input id="scene-min-pixels" type="number" min="1" step="1" placeholder="跟随全局" disabled></label>
+      <button id="reset-min-pixels" disabled>跟随全局</button>
+    </div>
     </div>
     <div id="album-panel" hidden>
       <div class="album-toolbar">

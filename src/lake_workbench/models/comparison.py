@@ -125,37 +125,116 @@ def _starts(size:int,tile:int,stride:int) -> list[int]:
     return positions
 
 
-def predict_tiled(model, image: np.ndarray, valid: np.ndarray, batch_size:int=4, *, return_routing:bool=False, calibrated_routing:bool=False):
+def predict_tiled(model, image: np.ndarray, valid: np.ndarray, batch_size:int=4, *, return_routing:bool=False, calibrated_routing:bool=False, batch_reduced=None):
     config = getattr(model, "config", {})
     if config.get("routing_profile"):
         from lake_workbench.models.routing import predict_routed_tiled
         probability,routing=predict_routed_tiled(model,image,valid,batch_size,calibrated=calibrated_routing)
         return (probability,routing) if return_routing else probability
+    def read_window(y, x, h, w):
+        return image[:, y:y+h, x:x+w], valid[y:y+h, x:x+w]
+
+    probability = _predict_windows(model, valid.shape, read_window, batch_size, batch_reduced, valid)
+    return (probability, None) if return_routing else probability
+
+
+def predict_tiled_strips(model, shape, read_window, write_rows, batch_size, batch_reduced):
+    """Write completed rows in order while keeping one tile height in memory."""
+    if getattr(model, "config", {}).get("routing_profile"):
+        raise ValueError("条带推理不支持自动路由模型")
+    _predict_windows(model, shape, read_window, batch_size, batch_reduced, write_rows=write_rows)
+
+
+def _predict_windows(model, shape, read_window, batch_size, batch_reduced, valid=None, write_rows=None):
     import torch
-    height,width=valid.shape
+    config = getattr(model, "config", {})
+    height,width=shape
     tile=256;stride=128
     taper=np.maximum(np.outer(np.hanning(tile),np.hanning(tile)),1e-3).astype('float32')
-    total=np.zeros((height,width),dtype='float32');weights=np.zeros_like(total)
+    rows = min(tile, height) if write_rows is not None else height
+    total = np.zeros((rows, width), dtype='float32')
+    weights = np.zeros_like(total)
+    head = 0
+
+    def finalize_to(stop):
+        nonlocal head
+        while head < stop:
+            index = head % rows
+            count = min(stop - head, rows - index)
+            block = slice(index, index + count)
+            covered = weights[block] > 0
+            np.divide(total[block], weights[block], out=total[block], where=covered)
+            write_rows(head, total[block], covered)
+            total[block].fill(0)
+            weights[block].fill(0)
+            head += count
+
+    def accumulate(probability, y, x, h, w):
+        if write_rows is not None:
+            finalize_to(y)
+            y %= rows
+        # At most two pieces when the window wraps around the row buffer.
+        first = min(h, rows - y)
+        total[y:y+first, x:x+w] += probability[:first, :w] * taper[:first, :w]
+        weights[y:y+first, x:x+w] += taper[:first, :w]
+        if first < h:
+            total[:h-first, x:x+w] += probability[first:h, :w] * taper[first:h, :w]
+            weights[:h-first, x:x+w] += taper[first:h, :w]
     patches=[];locations=[]
-    def flush():
-        if not patches:return
-        tensor=torch.from_numpy(np.stack(patches)).to(model.device)
+    device = torch.device(model.device)
+    capacity = batch_size
+
+    def infer_batch(batch):
+        tensor = torch.from_numpy(np.stack(batch)).to(device)
         with torch.inference_mode():
-            probabilities=torch.sigmoid(model.model(tensor).squeeze(1)).cpu().numpy()
-        for probability,(y,x,h,w) in zip(probabilities,locations,strict=True):
-            total[y:y+h,x:x+w]+=probability[:h,:w]*taper[:h,:w]
-            weights[y:y+h,x:x+w]+=taper[:h,:w]
-        patches.clear();locations.clear()
+            return torch.sigmoid(model.model(tensor).squeeze(1)).cpu().numpy()
+
+    def flush():
+        nonlocal capacity
+        start = 0
+        while start < len(patches):
+            size = min(capacity, len(patches) - start)
+            try:
+                probabilities = infer_batch(patches[start:start + size])
+            except RuntimeError as error:
+                out_of_memory = isinstance(error, torch.OutOfMemoryError)
+                if device.type == "mps":
+                    message = str(error).lower()
+                    out_of_memory |= ("mps backend out of memory" in message or
+                                      "mps command buffer execution failed: insufficient memory" in message)
+                if (batch_reduced is None or device.type not in {"cuda", "mps"}
+                        or not out_of_memory):
+                    raise
+                if size == 1:
+                    raise RuntimeError("单窗口推理仍超出设备内存，可使用 CPU 重试") from error
+            else:
+                for probability, (y, x, h, w) in zip(
+                    probabilities, locations[start:start + size], strict=True
+                ):
+                    accumulate(probability, y, x, h, w)
+                start += size
+                continue
+            # Leave the exception scope before releasing cached GPU allocations.
+            capacity = max(1, size // 2)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            else:
+                torch.mps.empty_cache()
+            batch_reduced(size, capacity)
+        patches.clear()
+        locations.clear()
     model.model.eval()
     for y in _starts(height,tile,stride):
         for x in _starts(width,tile,stride):
             h,w=min(tile,height-y),min(tile,width-x)
-            if not valid[y:y+h,x:x+w].any():continue
-            patch=np.zeros((image.shape[0],tile,tile),dtype='float32')
-            patch[:,:h,:w]=image[:,y:y+h,x:x+w]
+            features, window_valid = read_window(y, x, h, w)
+            if not window_valid.any():
+                continue
+            patch = np.zeros((features.shape[0], tile, tile), dtype='float32')
+            patch[:, :h, :w] = features
             if config.get("zscore_training_recipe"):
                 patch_valid = np.zeros((tile, tile), dtype=bool)
-                patch_valid[:h, :w] = valid[y:y+h, x:x+w]
+                patch_valid[:h, :w] = window_valid
                 values = patch[:4, patch_valid]
                 normalized = (patch - model.mean[:, None, None]) / model.std[:, None, None]
                 normalized[:4] = 0
@@ -166,7 +245,6 @@ def predict_tiled(model, image: np.ndarray, valid: np.ndarray, batch_size:int=4,
                 patch = normalized
             elif config.get("normalization_mode") == "patch_zscore":
                 channels = config["dynamic_channels"]
-                window_valid = valid[y:y+h, x:x+w]
                 values = patch[:, :h, :w][:, window_valid].astype(np.float64)
                 mean = model.mean.astype(np.float64)
                 std = model.std.astype(np.float64)
@@ -177,11 +255,19 @@ def predict_tiled(model, image: np.ndarray, valid: np.ndarray, batch_size:int=4,
             else:
                 patch=(patch-model.mean[:,None,None])/model.std[:,None,None]
             patches.append(np.ascontiguousarray(patch));locations.append((y,x,h,w))
-            if len(patches)==batch_size:flush()
+            if len(patches)==capacity:flush()
     flush()
-    if np.any(valid & (weights<=0)):raise ValueError('推理拼接遗漏有效像素')
-    probability=np.divide(total,weights,out=np.zeros_like(total),where=weights>0)
-    return (probability,None) if return_routing else probability
+    if write_rows is not None:
+        finalize_to(height)
+        return
+    for row in range(0, height, 256):
+        rows = slice(row, row + 256)
+        covered = weights[rows] > 0
+        if np.any(valid[rows] & ~covered):
+            raise ValueError('推理拼接遗漏有效像素')
+        # Uncovered pixels were never accumulated and already contain zero.
+        np.divide(total[rows], weights[rows], out=total[rows], where=covered)
+    return total
 
 
 def _assets(catalog,site) -> list[dict]:

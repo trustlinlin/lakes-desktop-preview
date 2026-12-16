@@ -48,6 +48,55 @@ def preview(image, mask_path, output, limit=2048):
         picture.save(output / f"thumbnail-{name}.png")
 
 
+def display_preview(mask_path, output, minimum):
+    """Filter 4-connected water regions by native-grid pixel count."""
+    from contextlib import ExitStack
+
+    import numpy as np
+    import rasterio
+    from PIL import Image
+    from rasterio.windows import Window
+    from scipy import ndimage
+
+    with Image.open(output / "base.png") as image:
+        base = image.convert("RGBA")
+
+    overlay = np.zeros((base.height, base.width, 4), dtype=np.uint8)
+    with rasterio.open(mask_path) as mask:
+        if minimum <= mask.height * mask.width:
+            with TemporaryDirectory(dir=output) as scratch, ExitStack() as mapped:
+                scratch = Path(scratch)
+                water = np.memmap(scratch / "water", mode="w+", dtype="bool", shape=mask.shape)
+                mapped.callback(water._mmap.close)
+                labels = np.memmap(scratch / "labels", mode="w+", dtype="int32", shape=mask.shape)
+                mapped.callback(labels._mmap.close)
+                for row in range(0, mask.height, 128):
+                    height = min(128, mask.height - row)
+                    water[row:row + height] = mask.read(1, window=Window(0, row, mask.width, height)) == 1
+                count = ndimage.label(water, output=labels)
+                sizes = np.memmap(scratch / "sizes", mode="w+", dtype="int64", shape=(count + 1,))
+                mapped.callback(sizes._mmap.close)
+                for row in range(0, mask.height, 128):
+                    ids, pixels = np.unique(labels[row:row + 128], return_counts=True)
+                    sizes[ids] += pixels
+                sizes[0] = 0
+                # Sample the native label at the center of each preview pixel.
+                rows = (2 * np.arange(base.height, dtype=np.int64) + 1) * mask.height // (2 * base.height)
+                cols = (2 * np.arange(base.width, dtype=np.int64) + 1) * mask.width // (2 * base.width)
+                for row in range(0, base.height, 128):
+                    block = overlay[row:row + 128]
+                    visible = sizes[labels[rows[row:row + 128, None], cols]] >= minimum
+                    block[visible] = (25, 200, 255, 150)
+
+    prediction = Image.alpha_composite(base, Image.fromarray(overlay, mode="RGBA"))
+    destination = output / f"display-{minimum}"
+    destination.mkdir(exist_ok=True)
+    prediction.save(destination / "preview.png")
+    prediction.thumbnail((480, 480), Image.Resampling.LANCZOS)
+    prediction.save(destination / "thumbnail-prediction.tmp", format="PNG")
+    (destination / "thumbnail-prediction.tmp").replace(destination / "thumbnail-prediction.png")
+
+
 def shapefile(mask_path, output):
     import geopandas as gpd
     import numpy as np
@@ -84,15 +133,20 @@ def shapefile(mask_path, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("preview", "shapefile"))
+    parser.add_argument("kind", choices=("preview", "display", "shapefile"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--limit", type=int, default=2048)
+    parser.add_argument("--min-pixels", type=int, default=1)
     args = parser.parse_args()
     mask_path = args.output / "mask.tif"
     if args.kind == "preview":
         if args.image is None:
             parser.error("preview requires --image")
         preview(args.image, mask_path, args.output, limit=args.limit)
+    elif args.kind == "display":
+        if args.min_pixels < 1:
+            parser.error("--min-pixels must be at least 1")
+        display_preview(mask_path, args.output, args.min_pixels)
     else:
         shapefile(mask_path, args.output)
