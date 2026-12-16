@@ -10,10 +10,12 @@ let zoom = 1;
 const checkedJobs = new Set();
 let failedExports;
 let thresholdResultKey;
-let modelName;
+let currentModel;
 let albumVisible = false;
 let albumPage = 0;
 let lastViewedImage;
+let albumOrigin;
+let albumScroll = 0;
 const albumGrid = byId('album-grid');
 
 function sizePreview() {
@@ -30,10 +32,10 @@ function sizePreview() {
   byId('image-stack').style.transform = `translate(${offset.x}px, ${offset.y}px) translate(-50%, -50%)`;
 }
 
-async function safe(operation) {
-  byId('notice').textContent = '';
+async function safe(operation, status = byId('notice')) {
+  status.textContent = '';
   try { return await operation(); }
-  catch (error) { byId('notice').textContent = error.message; }
+  catch (error) { status.textContent = error.message; }
 }
 function reportImport(result) {
   if (!result) return;
@@ -47,7 +49,10 @@ function reportImport(result) {
 function adjacentImage(step) {
   const index = jobs.findIndex(job => job.id === selected);
   for (let i = index + step; i >= 0 && i < jobs.length; i += step) {
-    if (['done', 'updating'].includes(jobs[i].status)) return jobs[i];
+    const job = jobs[i];
+    if (!['done', 'updating'].includes(job.status)) continue;
+    if (albumOrigin && byId('album-filter').value === 'checked' && !checkedJobs.has(job.id)) continue;
+    return job;
   }
 }
 
@@ -66,11 +71,19 @@ async function renderPreview() {
   byId('previous-image').disabled = !adjacentImage(-1);
   byId('next-image').disabled = !adjacentImage(1);
   const job = jobs.find(item => item.id === selected);
-  byId('result').textContent = job?.name || '推理结果';
-  byId('details').textContent = job?.status === 'done'
-    ? `水体 ${(job.area / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 4 })} km² · ${job.modelName} · 阈值 ${Number(job.threshold).toFixed(2)} · ${job.deviceName || ''}`
-    : [job?.deviceName, job?.stage, job?.message === job?.stage ? '' : job?.message].filter(Boolean).join(' · ');
+  const title = byId('result');
+  const details = byId('details');
+  title.title = title.textContent = job?.name || '推理结果';
   const ready = ['done', 'updating'].includes(job?.status);
+  const progress = [job?.deviceName, job?.stage, job?.message === job?.stage ? '' : job?.message].filter(Boolean);
+  const stats = ready ? [
+    `结果模型 ${shortModelName(job.modelName)}`,
+    `水体 ${(job.area / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 4 })} km²`,
+    `阈值 ${Number(job.threshold).toFixed(2)}`,
+    ...(job.status === 'updating' ? progress : [job.deviceName].filter(Boolean)),
+  ] : progress;
+  details.textContent = stats.join(' · ');
+  details.title = ready ? [`结果模型 ${job.modelName}`, ...stats.slice(1)].join(' · ') : details.textContent;
   const resultKey = ready ? `${job.id}:${job.threshold}` : '';
   if (resultKey && thresholdResultKey !== resultKey) {
     thresholdResultKey = resultKey;
@@ -80,6 +93,8 @@ async function renderPreview() {
   for (const id of ['result-threshold', 'apply-threshold', 'rerun', 'png', 'zip']) {
     byId(id).disabled = job?.status !== 'done';
   }
+  byId('toggle-result-controls').disabled = !ready;
+  if (!ready) showResultControls(false);
   byId('placeholder').hidden = ready;
   byId('image-stack').hidden = !ready;
   const minimum = byId('scene-min-pixels');
@@ -114,6 +129,7 @@ async function renderPreview() {
 }
 function render() {
   const count = status => jobs.filter(job => job.status === status).length;
+  updateQueueToggle();
   byId('queue-summary').textContent = `共 ${jobs.length} 张 · 已完成 ${count('done')} · 待开始 ${count('pending')} · 排队 ${count('queued')} · 处理中 ${count('running') + count('updating')} · 失败 ${count('failed')} · 已取消 ${count('cancelled')}`;
   const pending = count('pending');
   byId('start-pending').hidden = pending === 0;
@@ -142,7 +158,13 @@ function render() {
     const status = document.createElement('span');
     status.textContent = `${statuses[job.status]}${job.stage ? ` · ${job.stage}` : ''}`;
     button.append(status);
-    button.onclick = () => { selected = job.id; if (albumVisible) showView(false); else render(); };
+    button.onclick = () => {
+      selected = job.id;
+      albumOrigin = undefined;
+      byId('album-view').textContent = '相册';
+      if (albumVisible) showView(false);
+      else render();
+    };
     row.append(button);
     const operation = ['failed', 'cancelled'].includes(job.status) ? 'retry'
       : ['pending', 'queued', 'running', 'updating'].includes(job.status) ? 'cancel' : null;
@@ -169,10 +191,13 @@ function render() {
   checkedJobs.forEach(id => { if (!jobs.some(job => job.id === id)) checkedJobs.delete(id); });
   updateBulk();
   if (albumVisible) renderAlbum();
-  else void safe(renderPreview);
+  else void renderPreview().catch(error => {
+    byId('notice').textContent = error.message;
+  });
 }
 function updateBulk() {
   const count = checkedJobs.size;
+  byId('selection-count').textContent = count ? `已选 ${count} 张` : '';
   for (const id of ['bulk-rerun', 'bulk-png', 'bulk-zip']) {
     byId(id).disabled = !jobs.some(job => checkedJobs.has(job.id) && job.status === 'done');
   }
@@ -181,18 +206,64 @@ function updateBulk() {
   selectAll.checked = jobs.length > 0 && count === jobs.length;
   selectAll.indeterminate = count > 0 && count < jobs.length;
 }
+function updateQueueToggle() {
+  const hidden = byId('queue-pane').hidden;
+  const button = byId('toggle-queue');
+  button.setAttribute('aria-expanded', String(!hidden));
+  button.textContent = hidden ? '显示队列' : '隐藏队列';
+  const activity = byId('queue-activity');
+  if (!hidden) {
+    activity.textContent = '';
+    return;
+  }
+  const active = jobs.filter(job => ['queued', 'running', 'updating'].includes(job.status)).length;
+  const pending = jobs.filter(job => job.status === 'pending').length;
+  const failed = jobs.filter(job => job.status === 'failed').length;
+  const status = [active && `${active} 张进行中`, pending && `${pending} 张待开始`, failed && `${failed} 张失败`].filter(Boolean).join(' · ');
+  if (activity.textContent !== status) activity.title = activity.textContent = status;
+}
+
+function showResultControls(visible) {
+  byId('result-controls').hidden = !visible;
+  byId('toggle-result-controls').setAttribute('aria-expanded', String(visible));
+}
+byId('toggle-result-controls').onclick = () => {
+  showResultControls(byId('result-controls').hidden);
+  sizePreview();
+};
+
+byId('toggle-queue').onclick = () => {
+  const pane = byId('queue-pane');
+  pane.hidden = !pane.hidden;
+  updateQueueToggle();
+  sizePreview();
+};
 window.lakes.onJobs(next => { jobs = next; if (!jobs.some(job => job.id === selected)) selected = jobs[0]?.id; render(); });
+function shortModelName(name) {
+  return name?.split(' · ')[0] || '未知模型';
+}
+
 function showModel(model) {
-  modelName = model.name;
+  currentModel = model;
+  byId('model-label').textContent = shortModelName(model.name);
+  byId('open-models').title = model.name;
+  byId('current-model-name').textContent = model.name;
+  byId('current-model-path').textContent = model.path;
   showDefaultThreshold(model.threshold);
+  for (const button of byId('model-list').querySelectorAll('button')) {
+    if (button.dataset.path === model.path) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
 }
 function showDefaultThreshold(value) {
   const label = Number(value).toFixed(2);
   byId('threshold').value = label;
   byId('threshold-value').value = label;
-  byId('model-label').textContent = `${modelName} · 全局阈值 ${label}`;
 }
-window.lakes.getModel().then(showModel);
+void safe(async () => {
+  const model = await window.lakes.getModel();
+  if (!currentModel) showModel(model);
+});
 window.lakes.onModel(showModel);
 const preferences = byId('preferences');
 function showDevices(report) {
@@ -206,7 +277,7 @@ function showDevices(report) {
   list.value = report.selected;
   list.disabled = false;
   const label = report.warning || `${report.selected === 'auto' ? '自动选择' : '已选择'}：${report.resolved.name}`;
-  byId('device-label').textContent = `后续任务设备 · ${label}`;
+  byId('device-label').title = byId('device-label').textContent = `后续任务设备 · ${label}`;
   byId('device-status').textContent = label;
   byId('device-reasons').replaceChildren(...report.devices.filter(device => !device.available).map(device => {
     const item = document.createElement('li');
@@ -221,7 +292,7 @@ async function refreshDevices(refresh = false) {
   try { showDevices(await window.lakes.getDevices(refresh)); }
   catch (error) {
     byId('device-status').textContent = error.message;
-    byId('device-label').textContent = '设备检测失败，请在设置中重新检测';
+    byId('device-label').title = byId('device-label').textContent = '设备检测失败，请在设置中重新检测';
   } finally { byId('refresh-devices').disabled = false; }
 }
 window.lakes.onDevice(showDevices);
@@ -236,25 +307,70 @@ byId('device-list').onchange = () => updatePreference(async () => {
     return '推理设备已保存，将用于之后加入队列的任务';
   } finally { await refreshDevices(); }
 });
+const modelPicker = byId('model-picker');
+const modelOptions = byId('model-options');
+const modelStatus = byId('model-status');
+
 async function refreshModels() {
   const { current, models } = await window.lakes.listModels();
-  const options = models.map(model => new Option(model.name, model.path));
-  if (!models.some(model => model.path === current)) options.unshift(new Option('当前权重（目录外）', current));
-  const list = byId('model-list');
-  list.replaceChildren(...options);
-  list.value = current;
+  byId('model-list').replaceChildren(...models.map(model => {
+    const row = document.createElement('li');
+    const button = document.createElement('button');
+    const label = document.createElement('span');
+    label.textContent = model.name;
+    button.append(label);
+    button.dataset.path = model.path;
+    button.title = model.path;
+    if (model.path === (currentModel?.path ?? current)) button.setAttribute('aria-current', 'true');
+    button.onclick = () => {
+      if (button.getAttribute('aria-current') !== 'true') {
+        void changeModel(() => window.lakes.selectModel(model.path), button);
+      }
+    };
+    row.append(button);
+    return row;
+  }));
+  byId('model-list-empty').hidden = models.length > 0;
 }
-byId('model-list').onchange = () => updatePreference(async () => {
+
+modelPicker.addEventListener('toggle', async event => {
+  if (event.newState !== 'open' || modelOptions.disabled) return;
+  modelOptions.disabled = true;
+  byId('model-list').replaceChildren();
+  byId('model-list-empty').hidden = true;
+  modelStatus.textContent = '正在读取模型列表…';
   try {
-    const model = await window.lakes.selectModel(byId('model-list').value);
-    return `已选用 ${model.name}`;
-  } finally { await refreshModels(); }
+    await refreshModels();
+    modelStatus.textContent = '';
+  } catch (error) {
+    modelStatus.textContent = error.message;
+  } finally {
+    modelOptions.disabled = false;
+  }
 });
+
+async function changeModel(select, trigger) {
+  modelOptions.disabled = true;
+  modelStatus.textContent = '正在选择并校验权重…';
+  try {
+    const model = await select();
+    if (model) showModel(model);
+    modelStatus.textContent = model ? `已选用 ${shortModelName(model.name)}` : '';
+  } catch (error) {
+    const status = modelPicker.matches(':popover-open') ? modelStatus : byId('notice');
+    status.textContent = error.message;
+  } finally {
+    modelOptions.disabled = false;
+    if (modelPicker.matches(':popover-open')) trigger.focus({ preventScroll: true });
+  }
+}
+
+byId('choose-model').onclick = event => changeModel(() => window.lakes.chooseModel(), event.currentTarget);
+
 byId('open-settings').onclick = () => safe(async () => {
   const directories = await window.lakes.getDirectories();
   for (const [kind, directory] of Object.entries(directories)) byId('directory-' + kind).textContent = directory;
   byId('preferences-status').textContent = '';
-  await refreshModels();
   preferences.showModal();
   void refreshDevices();
 });
@@ -270,27 +386,21 @@ for (const button of document.querySelectorAll('[data-directory]')) {
     const directory = await window.lakes.chooseDirectory(kind);
     if (directory) {
       byId('directory-' + kind).textContent = directory;
-      if (kind === 'model') await refreshModels();
     }
     return directory && '默认目录已保存';
   });
 }
-byId('choose-model').onclick = () => updatePreference(async () => {
-  const model = await window.lakes.chooseModel();
-  if (model) await refreshModels();
-  return model && `已校验并选用 ${model.name}`;
-});
 byId('threshold').oninput = () => { byId('threshold-value').value = Number(byId('threshold').value).toFixed(2); };
 byId('threshold').onchange = () => safe(async () => {
   const value = await window.lakes.setThreshold(byId('threshold').value);
   showDefaultThreshold(value);
-});
+}, byId('preferences-status'));
 byId('global-min-pixels').onchange = event => safe(async () => {
   const input = event.target;
   try { input.value = await window.lakes.setMinPixels(null, input.value); }
   catch (error) { input.value = input.defaultValue; throw error; }
   input.defaultValue = input.value;
-});
+}, byId('preferences-status'));
 byId('scene-min-pixels').onchange = event => safe(async () => {
   const input = event.target;
   const job = jobs.find(item => item.id === selected);
@@ -335,7 +445,7 @@ const viewport = byId('viewport');
 function fitPreview() {
   zoom = 1;
   offset = { x: 0, y: 0 };
-  byId('zoom-label').textContent = '适合窗口';
+  byId('zoom-label').textContent = '100%';
   sizePreview();
 }
 function zoomAt(factor, x = 0, y = 0) {
@@ -376,7 +486,10 @@ viewport.addEventListener('lostpointercapture', () => {
   viewport.classList.remove('panning');
 });
 viewport.addEventListener('keydown', event => {
-  if (event.key === '+' || event.key === '=') zoomAt(1.25);
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key === 'ArrowLeft') selectAdjacent(-1);
+  else if (event.key === 'ArrowRight') selectAdjacent(1);
+  else if (event.key === '+' || event.key === '=') zoomAt(1.25);
   else if (event.key === '-') zoomAt(0.8);
   else if (event.key === '0') fitPreview();
   else return;
@@ -452,11 +565,11 @@ for (const format of ['png', 'zip']) byId(format).onclick = () => safe(async () 
 });
 
 function showView(album) {
+  if (albumVisible === album) return;
+  if (!album) albumScroll = albumGrid.scrollTop;
   albumVisible = album;
   byId('single-panel').hidden = album;
   byId('album-panel').hidden = !album;
-  byId('single-view').setAttribute('aria-pressed', String(!album));
-  byId('album-view').setAttribute('aria-pressed', String(album));
   if (album) {
     request++;
     rendered = '';
@@ -464,14 +577,16 @@ function showView(album) {
     if (jobs.some(job => job.id === selected && ['done', 'updating'].includes(job.status))) {
       lastViewedImage = selected;
     }
-    const index = albumJobs().findIndex(job => job.id === lastViewedImage);
-    if (index >= 0) albumPage = Math.floor(index / Number(byId('album-size').value));
     renderAlbum();
-    albumGrid.querySelector('.album-card.is-last-viewed')?.scrollIntoView({ block: 'nearest' });
-  }
-  else {
+    albumGrid.scrollTop = albumScroll;
+    const origin = [...albumGrid.children].find(card => card.dataset.job === albumOrigin);
+    (origin || byId('album-title')).focus({ preventScroll: true });
+    albumOrigin = undefined;
+  } else {
     albumGrid.replaceChildren();
+    byId('album-view').textContent = albumOrigin ? '返回相册' : '相册';
     render();
+    viewport.focus({ preventScroll: true });
     sizePreview();
   }
 }
@@ -486,7 +601,13 @@ function renderAlbum() {
   const ready = albumJobs();
   const pages = Math.ceil(ready.length / size);
   albumPage = Math.min(albumPage, Math.max(0, pages - 1));
-  byId('album-count').textContent = pages ? `第 ${albumPage + 1} / ${pages} 页 · 共 ${ready.length} 张` : '暂无已完成影像';
+  byId('album-grid').hidden = !pages;
+  byId('album-empty').hidden = Boolean(pages);
+  byId('album-empty-message').textContent = byId('album-filter').value === 'checked'
+    ? '当前没有勾选已完成的影像。'
+    : '暂无已完成影像。';
+  byId('album-count').textContent = pages ? `第 ${albumPage + 1} / ${pages} 页 · 共 ${ready.length} 张` : '';
+  byId('album-count').closest('nav').hidden = !pages;
   byId('album-prev').disabled = albumPage === 0;
   byId('album-next').disabled = albumPage + 1 >= pages;
   const original = byId('album-original').checked || albumPeek;
@@ -499,6 +620,7 @@ function renderAlbum() {
     card.className = 'album-card';
     card.classList.toggle('is-last-viewed', lastViewed);
     card.dataset.key = key;
+    card.dataset.job = job.id;
     const preview = document.createElement('img');
     preview.loading = 'lazy';
     preview.decoding = 'async';
@@ -515,26 +637,40 @@ function renderAlbum() {
       badge.textContent = '刚查看';
       title.append(' ', badge);
     }
-    card.onclick = () => { selected = job.id; showView(false); };
+    card.onclick = () => {
+      selected = albumOrigin = job.id;
+      showView(false);
+    };
     window.lakes.preview(job.id, original).then(src => {
       if (src && card.isConnected) preview.src = src;
     }).catch(() => { if (card.isConnected) preview.alt = '预览加载失败'; });
     return card;
   });
   if (cards.length !== albumGrid.children.length || cards.some((card, i) => card !== albumGrid.children[i])) {
+    const focusedJob = document.activeElement?.closest('#album-grid .album-card')?.dataset.job;
     albumGrid.replaceChildren(...cards);
+    if (focusedJob) {
+      const card = cards.find(item => item.dataset.job === focusedJob);
+      (card || byId('album-title')).focus({ preventScroll: true });
+    }
   }
 }
 
 let albumPeek = false;
-byId('single-view').onclick = () => showView(false);
 byId('album-view').onclick = () => showView(true);
+byId('return-to-image').onclick = () => showView(false);
+window.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || !albumOrigin ||
+      document.querySelector('dialog[open], :popover-open')) return;
+  event.preventDefault();
+  showView(true);
+});
 for (const id of ['album-size', 'album-filter']) {
-  byId(id).onchange = () => { albumPage = 0; renderAlbum(); };
+  byId(id).onchange = () => { albumPage = 0; renderAlbum(); albumGrid.scrollTop = 0; };
 }
 byId('album-original').onchange = renderAlbum;
-byId('album-prev').onclick = () => { albumPage--; renderAlbum(); };
-byId('album-next').onclick = () => { albumPage++; renderAlbum(); };
+byId('album-prev').onclick = () => { albumPage--; renderAlbum(); albumGrid.scrollTop = 0; };
+byId('album-next').onclick = () => { albumPage++; renderAlbum(); albumGrid.scrollTop = 0; };
 function peekAlbum(peek) {
   if (albumPeek === peek) return;
   albumPeek = peek;

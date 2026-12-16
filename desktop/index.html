@@ -10,51 +10,114 @@
 </head>
 <body>
 <header>
-  <div><h1>Lakes 水体预测</h1><p id="model-label">正在读取模型</p><p id="device-label" role="status">正在检测推理设备…</p></div>
+  <div class="app-identity">
+    <h1>Lakes 水体预测</h1>
+    <button id="open-models" popovertarget="model-picker"><span>推理模型</span><strong id="model-label">正在读取…</strong><span aria-hidden="true">▾</span></button>
+    <div class="header-status">
+      <p id="device-label" role="status">正在检测推理设备…</p>
+      <p id="queue-activity" role="status"></p>
+    </div>
+  </div>
   <div class="header-actions">
-  <button id="select" class="primary">选择影像</button>
-  <button id="select-folder">导入文件夹</button>
-  <label>全局阈值（新导入影像） <input id="threshold" type="range" min="0.01" max="0.99" step="0.01" value="0.80"><output id="threshold-value" for="threshold">0.80</output></label>
-  <label>全局最小水体（像元） <input id="global-min-pixels" type="number" min="1" step="1" value="100"></label>
-  <button id="open-settings">设置</button>
+    <button id="toggle-queue" aria-controls="queue-pane" aria-expanded="true">隐藏队列</button>
+    <button id="select" class="primary">选择影像</button>
+    <button id="select-folder">导入文件夹</button>
+    <button id="open-settings">设置</button>
   </div>
 </header>
+<div id="model-picker" popover role="region" aria-labelledby="model-picker-title">
+  <div class="model-picker-heading">
+    <h2 id="model-picker-title">推理模型</h2>
+    <button popovertarget="model-picker" popovertargetaction="hide" autofocus>关闭</button>
+  </div>
+  <div class="active-model">
+    <strong id="current-model-name">正在读取当前模型…</strong>
+    <div id="current-model-path"></div>
+  </div>
+  <fieldset id="model-options">
+    <legend>权重目录中的模型</legend>
+    <ul id="model-list"></ul>
+    <p id="model-list-empty" hidden>默认权重目录中没有模型文件。</p>
+    <button id="choose-model">从文件选择权重…</button>
+  </fieldset>
+  <p id="model-status" role="status"></p>
+  <p class="model-scope">用于新导入的影像、待开始的影像和「重新生成」。已排队或正在运行的任务继续使用原模型。</p>
+</div>
 <main>
-  <aside aria-label="影像队列">
-    <h2>影像队列</h2><p id="queue-summary">共 0 张</p>
-    <p id="scan-summary" role="status" hidden></p>
-    <div class="queue-actions"><button id="start-pending" class="primary" hidden>开始推理</button><button id="cancel-all" class="danger" disabled>取消全部任务</button><button id="resume-all" hidden>恢复执行</button></div>
-    <div class="queue-actions"><label><input id="select-all" type="checkbox"> 全选</label><button id="bulk-rerun" disabled>重新生成</button><button id="bulk-png">下载 PNG</button><button id="bulk-zip">下载 Shapefile ZIP</button><button id="bulk-remove">移除</button></div>
+  <aside id="queue-pane" aria-labelledby="queue-title">
+    <div class="queue-heading">
+      <h2 id="queue-title">影像队列</h2>
+      <p id="queue-summary">共 0 张</p>
+    </div>
+    <div class="queue-actions">
+      <button id="start-pending" class="primary" hidden>开始推理</button>
+      <button id="cancel-all" class="danger" disabled>取消全部任务</button>
+      <button id="resume-all" hidden>恢复执行</button>
+    </div>
     <p id="empty">选择或拖入一个或多个五波段影像。ENVI 的 .img 需配套同名 .hdr。</p>
     <ul id="queue"></ul>
+    <div class="queue-actions queue-batch" aria-label="批量操作">
+      <label><input id="select-all" type="checkbox"> 全选</label>
+      <span id="selection-count" aria-live="polite"></span>
+      <div class="batch-buttons">
+        <button id="bulk-rerun" disabled>重新生成</button>
+        <button id="bulk-png" disabled>下载 PNG</button>
+        <button id="bulk-zip" disabled>下载 Shapefile ZIP</button>
+        <button id="bulk-remove" disabled>移除</button>
+      </div>
+    </div>
   </aside>
   <section aria-label="推理结果">
-    <div class="view-switch"><button id="single-view" aria-pressed="true">单图</button><button id="album-view" aria-pressed="false">批量相册</button></div>
     <div id="single-panel">
-    <div class="toolbar">
-      <div><h2 id="result">推理结果</h2><p id="details"></p></div>
-      <label><input id="original" type="checkbox" disabled> 查看原图（按住 Control）</label>
-      <button id="zoom-out" disabled aria-label="缩小">−</button><span id="zoom-label">适合窗口</span><button id="zoom-in" disabled aria-label="放大">＋</button><button id="fit" disabled>适合窗口</button>
-      <button id="rerun" disabled>重新生成</button>
-      <button id="png" disabled>保存 PNG</button>
-      <button id="zip" disabled>保存 Shapefile ZIP</button>
+      <div class="result-header">
+        <button id="album-view" class="album-back" aria-controls="album-panel">相册</button>
+        <div class="result-heading"><h2 id="result">推理结果</h2><p id="details"></p></div>
+      </div>
+      <div class="preview-tools" aria-label="预览工具">
+        <label><input id="original" type="checkbox" disabled> 查看原图 <span class="shortcut">按住 Control</span></label>
+        <div class="zoom-tools" aria-label="预览缩放">
+          <button id="zoom-out" disabled aria-label="缩小">−</button>
+          <span id="zoom-label" aria-label="相对于适合窗口的缩放比例">100%</span>
+          <button id="zoom-in" disabled aria-label="放大">＋</button>
+          <button id="fit" disabled>适合窗口</button>
+        </div>
+      </div>
+      <div class="viewport" id="viewport" tabindex="0" aria-label="影像预览，滚轮缩放，拖动平移"><p id="placeholder">预测完成后可在这里查看水体范围。</p><div class="image-stack" id="image-stack" hidden><img id="base-preview" alt="当前影像原图"><img id="preview" alt="当前影像的水体预测预览"></div><button id="previous-image" class="image-arrow" aria-label="上一张影像">‹</button><button id="next-image" class="image-arrow" aria-label="下一张影像">›</button><div id="drop-hint" hidden>松开鼠标，加入影像队列</div></div>
+      <footer class="result-footer">
+        <button id="toggle-result-controls" aria-controls="result-controls" aria-expanded="false" disabled>单图参数</button>
+        <div class="result-actions" aria-label="当前影像操作">
+          <button id="rerun" disabled>重新生成</button>
+          <button id="png" disabled>保存 PNG</button>
+          <button id="zip" disabled>保存 Shapefile ZIP</button>
+        </div>
+        <div id="result-controls" class="result-fields" hidden>
+          <div class="settings">
+            <label>单图阈值 <input id="result-threshold" type="range" min="0.01" max="0.99" step="0.01" value="0.80" disabled><output id="result-threshold-value" for="result-threshold">0.80</output></label>
+            <button id="apply-threshold" disabled>仅更新这张</button>
+          </div>
+          <div class="settings">
+            <label for="scene-min-pixels">最小水体（像元）</label>
+            <input id="scene-min-pixels" type="number" min="1" step="1" placeholder="跟随全局" disabled>
+            <button id="reset-min-pixels" disabled>跟随全局</button>
+          </div>
+        </div>
+      </footer>
     </div>
-    <div class="viewport" id="viewport" tabindex="0" aria-label="影像预览，滚轮缩放，拖动平移"><p id="placeholder">预测完成后可在这里查看水体范围。</p><div class="image-stack" id="image-stack" hidden><img id="base-preview" alt="当前影像原图"><img id="preview" alt="当前影像的水体预测预览"></div><button id="previous-image" class="image-arrow" aria-label="上一张影像">‹</button><button id="next-image" class="image-arrow" aria-label="下一张影像">›</button><div id="drop-hint" hidden>松开鼠标，加入影像队列</div></div>
-    <div class="settings result-controls"><label>单图阈值 <input id="result-threshold" type="range" min="0.01" max="0.99" step="0.01" value="0.80"><output id="result-threshold-value" for="result-threshold">0.80</output></label><button id="apply-threshold" disabled>仅更新这张</button></div>
-    <div class="settings result-controls">
-      <label>单图最小水体（像元） <input id="scene-min-pixels" type="number" min="1" step="1" placeholder="跟随全局" disabled></label>
-      <button id="reset-min-pixels" disabled>跟随全局</button>
-    </div>
-    </div>
-    <div id="album-panel" hidden>
+    <div id="album-panel" role="region" aria-labelledby="album-title" hidden>
       <div class="album-toolbar">
+        <h2 id="album-title" tabindex="-1">相册</h2>
         <label>范围 <select id="album-filter"><option value="all">全部已完成</option><option value="checked">仅勾选的已完成影像</option></select></label>
         <label>每页 <select id="album-size"><option selected>4</option><option>8</option><option>16</option><option>32</option></select></label>
         <label><input id="album-original" type="checkbox"> 查看原图</label>
       </div>
       <div id="album-grid" aria-label="预测结果相册"></div>
+      <div id="album-empty" hidden>
+        <p id="album-empty-message">暂无已完成影像。</p>
+        <button id="return-to-image">返回单图</button>
+      </div>
       <nav class="album-toolbar" aria-label="相册分页"><button id="album-prev">上一页</button><span id="album-count" role="status"></span><button id="album-next">下一页</button></nav>
     </div>
+    <p id="scan-summary" role="status" hidden></p>
     <button id="retry-export" hidden>重试失败的导出</button>
     <p id="notice" role="status"></p>
   </section>
@@ -62,6 +125,11 @@
 <dialog id="preferences">
   <header><h2>设置</h2><button id="close-settings">完成</button></header>
   <div class="preferences-body">
+    <fieldset class="global-defaults">
+      <legend>全局预测设置</legend>
+      <label>新导入影像的阈值 <input id="threshold" type="range" min="0.01" max="0.99" step="0.01" value="0.80"><output id="threshold-value" for="threshold">0.80</output></label>
+      <label>全局最小水体（像元） <input id="global-min-pixels" type="number" min="1" step="1" value="100"></label>
+    </fieldset>
     <div class="device-preference">
       <label for="device-list">推理设备</label>
       <select id="device-list" disabled><option>正在检测…</option></select>
@@ -75,8 +143,6 @@
     <div class="preference"><strong>DEM 根目录</strong><span id="directory-dem"></span><button data-directory="dem">更改目录</button></div>
     <div class="preference"><strong>默认保存目录</strong><span id="directory-downloads"></span><button data-directory="downloads">更改目录</button></div>
     <p>DEM 根目录下应包含 copernicus_glo30 瓦片目录。</p>
-    <label>当前模型 <select id="model-list"></select></label>
-    <button id="choose-model">从文件选择权重</button>
     <p id="preferences-status" role="status"></p>
   </div>
 </dialog>

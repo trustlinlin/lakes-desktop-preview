@@ -144,11 +144,12 @@ async function drain() {
       publish();
     });
     if (active.cancelled) return;
-    job.message = '正在生成预览';
-    publish();
-    await worker('export_result.py', ['preview', job.folder, '--image', job.image, '--limit', '2048']);
-    job.status = 'done';
+    job.stage = '正在生成预览';
     job.message = '';
+    publish();
+    await prepareResultPreview(job, job.folder);
+    job.status = 'done';
+    job.stage = '已完成';
   } catch (error) {
     job.status = 'failed';
     job.message = error.message;
@@ -500,7 +501,7 @@ async function updateResult(job, threshold, newModel) {
       });
     }
     if (active.cancelled) return false;
-    await worker('export_result.py', ['preview', staging, '--image', job.image, '--limit', '2048']);
+    await prepareResultPreview(job, staging);
     if (active.cancelled) return false;
     const hasProbability = await stat(path.join(staging, 'probability.npy')).then(() => true, error => {
       if (error.code === 'ENOENT') return false;
@@ -655,18 +656,39 @@ function currentPreview(job, folder, minimum) {
   return !closing && previewJob(job.id)?.resultFolder === folder && effectiveMinPixels(job) === minimum;
 }
 
+async function prepareResultPreview(job, folder) {
+  await worker('export_result.py', ['preview', folder, '--image', job.image, '--limit', '2048']);
+  // Finish the current display preview while this result still owns the worker slot.
+  for (let minimum = effectiveMinPixels(job); !active.cancelled && minimum > 1;) {
+    try {
+      const marker = path.join(folder, 'display-' + minimum, 'thumbnail-prediction.png');
+      if (!existsSync(marker)) await renderFilteredPreview(folder, minimum);
+    } catch (error) {
+      // Preserve the inference result. A preview request can retry the display filter.
+      if (!active.cancelled) console.error('无法预生成掩膜显示预览', error);
+    }
+    const current = effectiveMinPixels(job);
+    if (current === minimum) break;
+    minimum = current;
+  }
+}
+
+function renderFilteredPreview(folder, minimum) {
+  return worker('export_result.py', ['display', folder, '--min-pixels', String(minimum)]);
+}
+
 function filteredPreview(job, folder, minimum) {
   const destination = path.join(folder, 'display-' + minimum);
+  if (existsSync(path.join(destination, 'thumbnail-prediction.png'))) return Promise.resolve(destination);
   if (!pendingFilters.has(destination)) {
     const task = filterQueue.then(async () => {
-      if (existsSync(path.join(destination, 'thumbnail-prediction.png'))) return;
       while (active && currentPreview(job, folder, minimum)) {
         await new Promise(resolve => setTimeout(resolve, 100));
       }
       if (!currentPreview(job, folder, minimum)) return;
       active = { id: job.id };
       try {
-        await worker('export_result.py', ['display', folder, '--min-pixels', String(minimum)]);
+        await renderFilteredPreview(folder, minimum);
       } finally {
         active = undefined;
         void drain();
