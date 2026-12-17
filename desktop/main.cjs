@@ -39,8 +39,7 @@ const modelLabel = file => path.basename(file) === 'best.pt' && path.basename(pa
 let selectedModelName = process.env.LAKES_WEIGHTS ? modelLabel(weights) : deliveryModelName;
 let selectedThreshold = 0.8;
 let globalMinPixels = 100;
-let filterQueue = Promise.resolve();
-const pendingFilters = new Map();
+const pendingPreviews = new Map();
 const effectiveMinPixels = job => job.minPixelsOverride ?? globalMinPixels;
 let directories = {};
 const trialData = path.join(root, 'trial-data');
@@ -214,6 +213,25 @@ function runInference(image, weights, threshold, output, device, onProgress) {
 
 async function drain() {
   if (active || closing) return;
+  for (const task of pendingPreviews.values()) {
+    if (!task.requested()) {
+      pendingPreviews.delete(task.file);
+      task.resolve();
+      continue;
+    }
+    active = { id: task.job.id };
+    try {
+      await residentWorker('export_result.py', task.args);
+      task.resolve();
+    } catch (error) {
+      task.reject(error);
+    } finally {
+      pendingPreviews.delete(task.file);
+      active = undefined;
+      void drain();
+    }
+    return;
+  }
   const job = jobs.find(item => item.status === 'queued');
   if (!job) return;
   active = { id: job.id, cancelled: false };
@@ -234,10 +252,7 @@ async function drain() {
       publish();
     });
     if (active.cancelled) return;
-    job.stage = '正在生成预览';
     job.message = '';
-    publish();
-    await prepareResultPreview(job, job.folder);
     job.status = 'done';
     job.stage = '已完成';
   } catch (error) {
@@ -600,8 +615,6 @@ async function updateResult(job, threshold, newModel) {
       });
     }
     if (active.cancelled) return false;
-    await prepareResultPreview(job, staging);
-    if (active.cancelled) return false;
     const hasProbability = await stat(path.join(staging, 'probability.npy')).then(() => true, error => {
       if (error.code === 'ENOENT') return false;
       throw error;
@@ -730,10 +743,7 @@ ipcMain.handle('cancel', (event, id) => {
     active.child?.kill();
   }
 });
-const previewFiles = {
-  base: 'base.png', prediction: 'preview.png',
-  'thumbnail-base': 'thumbnail-base.png', 'thumbnail-prediction': 'thumbnail-prediction.png',
-};
+const previewLayers = new Set(['base', 'prediction', 'thumbnail-base', 'thumbnail-prediction']);
 
 function previewJob(id) {
   return jobs.find(job => job.id === id && ['done', 'updating'].includes(job.status));
@@ -759,51 +769,28 @@ function currentPreview(job, folder, minimum) {
   return !closing && previewJob(job.id)?.resultFolder === folder && effectiveMinPixels(job) === minimum;
 }
 
-async function prepareResultPreview(job, folder) {
-  const initialMinimum = effectiveMinPixels(job);
-  await residentWorker('export_result.py', ['preview', folder, '--image', job.image, '--limit', '1536',
-    '--min-pixels', String(initialMinimum)]);
-  // A setting changed while the combined preview was running.
-  for (let minimum = effectiveMinPixels(job);
-    !active.cancelled && minimum !== initialMinimum;) {
-    try {
-      const marker = path.join(folder, 'display-' + minimum, 'thumbnail-prediction.png');
-      if (!existsSync(marker)) await renderFilteredPreview(folder, minimum);
-    } catch (error) {
-      // Preserve the inference result. A preview request can retry the display filter.
-      if (!active.cancelled) console.error('无法预生成掩膜显示预览', error);
-    }
-    const current = effectiveMinPixels(job);
-    if (current === minimum) break;
-    minimum = current;
-  }
-}
+function requestPreview(job, folder, layer, minimum, signal) {
+  const limit = layer.startsWith('thumbnail') ? 480 : 1536;
+  const cache = path.join(folder, 'preview-' + limit);
+  const file = path.join(cache, minimum === null ? 'base.png' : 'prediction-' + minimum + '.png');
+  const current = () => !closing && previewJob(job.id)?.resultFolder === folder &&
+    (minimum === null || currentPreview(job, folder, minimum));
+  if (existsSync(file)) return Promise.resolve(file);
 
-function renderFilteredPreview(folder, minimum) {
-  return residentWorker('export_result.py', ['display', folder, '--min-pixels', String(minimum)]);
-}
-
-function filteredPreview(job, folder, minimum) {
-  const destination = path.join(folder, 'display-' + minimum);
-  if (existsSync(path.join(destination, 'thumbnail-prediction.png'))) return Promise.resolve(destination);
-  if (!pendingFilters.has(destination)) {
-    const task = filterQueue.then(async () => {
-      while (active && currentPreview(job, folder, minimum)) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-      if (!currentPreview(job, folder, minimum)) return;
-      active = { id: job.id };
-      try {
-        await renderFilteredPreview(folder, minimum);
-      } finally {
-        active = undefined;
-        void drain();
-      }
-    }).finally(() => pendingFilters.delete(destination));
-    filterQueue = task.catch(() => {});
-    pendingFilters.set(destination, task);
+  let task = pendingPreviews.get(file);
+  if (!task) {
+    const signals = new Set();
+    let resolve, reject;
+    const promise = new Promise((success, failure) => { resolve = success; reject = failure; });
+    const args = ['view', folder, '--image', job.image, '--limit', String(limit)];
+    if (minimum !== null) args.push('--min-pixels', String(minimum));
+    task = { file, job, args, signals, promise, resolve, reject,
+      requested: () => current() && [...signals].some(item => !item.aborted) };
+    pendingPreviews.set(file, task);
   }
-  return pendingFilters.get(destination).then(() => destination);
+  task.signals.add(signal);
+  void drain();
+  return task.promise.then(() => file);
 }
 
 function previewURL(job, layer) {
@@ -877,25 +864,25 @@ app.whenReady().then(async () => {
     const [, id, revision, layer, extra] = url.pathname.split('/');
     const job = previewJob(id);
     if (request.method !== 'GET' || url.host !== 'scene' || extra !== undefined ||
-        !job || revision !== path.basename(job.resultFolder) || !Object.hasOwn(previewFiles, layer)) {
+        !job || revision !== path.basename(job.resultFolder) || !previewLayers.has(layer)) {
       return new Response(null, { status: 404 });
     }
     const revisionFolder = job.resultFolder;
-    let folder = revisionFolder;
-    if (layer.endsWith('prediction')) {
-      const minimum = Number(url.searchParams.get('minimum') ?? 1);
-      if (!currentPreview(job, revisionFolder, minimum)) return new Response(null, { status: 404 });
-      try {
-        folder = await filteredPreview(job, revisionFolder, minimum);
-      } catch (error) {
-        console.error('无法生成掩膜显示预览', error);
-        return new Response(null, { status: 500 });
-      }
-      if (!currentPreview(job, revisionFolder, minimum) ||
-          !existsSync(path.join(folder, previewFiles[layer]))) return new Response(null, { status: 404 });
+    const minimum = layer.endsWith('prediction') ? Number(url.searchParams.get('minimum')) : null;
+    if (minimum !== null && !currentPreview(job, revisionFolder, minimum)) {
+      return new Response(null, { status: 404 });
     }
-    return net.fetch(pathToFileURL(path.join(folder, previewFiles[layer])).href,
-      { signal: request.signal });
+    try {
+      const file = await requestPreview(job, revisionFolder, layer, minimum, request.signal);
+      if (request.signal.aborted || previewJob(id)?.resultFolder !== revisionFolder ||
+          (minimum !== null && !currentPreview(job, revisionFolder, minimum)) || !existsSync(file)) {
+        return new Response(null, { status: 404 });
+      }
+      return net.fetch(pathToFileURL(file).href, { signal: request.signal });
+    } catch (error) {
+      console.error('无法生成预览', error);
+      return new Response(null, { status: 500 });
+    }
   });
   window = new BrowserWindow({
     icon,
@@ -914,6 +901,8 @@ app.on('before-quit', event => {
   if (closing || !session) return;
   event.preventDefault();
   closing = true;
+  for (const task of pendingPreviews.values()) task.resolve();
+  pendingPreviews.clear();
   if (active) active.cancelled = true;
   const stopped = [...children].map(child => new Promise(resolve => {
     child.once('close', resolve);

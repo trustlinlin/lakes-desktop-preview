@@ -83,25 +83,30 @@ def export_png(image, mask_path, output, limit):
 
 
 def display_preview(mask_path, output, minimum, *, base=None):
+    from PIL import Image
+
+    if base is None:
+        with Image.open(output / "base.png") as image:
+            base = image.copy()
+    prediction = filtered_prediction(base, mask_path, output, minimum)
+    save_prediction(prediction, output / f"display-{minimum}")
+
+
+def filtered_prediction(base, mask_path, output, minimum):
     """Filter 4-connected water regions by native-grid pixel count."""
     from contextlib import ExitStack
 
     import numpy as np
     import rasterio
     from PIL import Image
+    from rasterio.enums import Resampling
     from rasterio.windows import Window
     from scipy import ndimage
 
-    if base is None:
-        with Image.open(output / "base.png") as image:
-            base = image.copy()
     if minimum == 1:
-        from rasterio.enums import Resampling
-
         with rasterio.open(mask_path) as mask:
             labels = mask.read(1, out_shape=(base.height, base.width), resampling=Resampling.nearest)
-        save_prediction(compose_prediction(base, labels == 1), output / "display-1")
-        return
+        return compose_prediction(base, labels == 1)
 
     overlay = np.zeros((base.height, base.width, 4), dtype=np.uint8)
     with rasterio.open(mask_path) as mask:
@@ -130,8 +135,31 @@ def display_preview(mask_path, output, minimum, *, base=None):
                     visible = sizes[labels[rows[row:row + 128, None], cols]] >= minimum
                     block[visible] = (25, 200, 255, 150)
 
-    prediction = Image.alpha_composite(base.convert("RGBA"), Image.fromarray(overlay, mode="RGBA"))
-    save_prediction(prediction, output / f"display-{minimum}")
+    return Image.alpha_composite(base.convert("RGBA"), Image.fromarray(overlay, mode="RGBA"))
+
+
+def view(image, mask_path, output, limit, minimum):
+    from PIL import Image
+
+    cache = output / f"preview-{limit}"
+    cache.mkdir(exist_ok=True)
+    base_path = cache / "base.png"
+    if base_path.is_file():
+        if minimum is None:
+            return
+        with Image.open(base_path) as saved:
+            base = saved.copy()
+    else:
+        base, _ = read_preview(image, mask_path, limit)
+        temporary = base_path.with_suffix(".tmp")
+        base.save(temporary, format="PNG")
+        temporary.replace(base_path)
+    if minimum is not None:
+        prediction = filtered_prediction(base, mask_path, output, minimum)
+        destination = cache / f"prediction-{minimum}.png"
+        temporary = destination.with_suffix(".tmp")
+        prediction.save(temporary, format="PNG")
+        temporary.replace(destination)
 
 def shapefile(mask_path, output):
     import geopandas as gpd
@@ -169,21 +197,23 @@ def shapefile(mask_path, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("preview", "display", "png", "shapefile"))
+    parser.add_argument("kind", choices=("preview", "display", "view", "png", "shapefile"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--limit", type=int, default=2048)
-    parser.add_argument("--min-pixels", type=int, default=1)
+    parser.add_argument("--min-pixels", type=int)
     args = parser.parse_args(argv)
     mask_path = args.output / "mask.tif"
-    if args.kind in ("preview", "png") and args.image is None:
-        parser.error("preview and png require --image")
-    if args.min_pixels < 1:
+    if args.kind in ("preview", "view", "png") and args.image is None:
+        parser.error(f"{args.kind} requires --image")
+    if args.min_pixels is not None and args.min_pixels < 1:
         parser.error("--min-pixels must be at least 1")
     if args.kind == "preview":
-        preview(args.image, mask_path, args.output, args.limit, args.min_pixels)
+        preview(args.image, mask_path, args.output, args.limit, args.min_pixels or 1)
     elif args.kind == "display":
-        display_preview(mask_path, args.output, args.min_pixels)
+        display_preview(mask_path, args.output, args.min_pixels or 1)
+    elif args.kind == "view":
+        view(args.image, mask_path, args.output, args.limit, args.min_pixels)
     elif args.kind == "png":
         export_png(args.image, mask_path, args.output, args.limit)
     else:
